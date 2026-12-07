@@ -29,6 +29,7 @@ static const char * volatile g_stage = "init";
 static uint16_t g_created_inst[16];
 static volatile int g_created_seen[16];
 static volatile int g_mhp_ready = 0;
+static volatile uint16_t g_discovered_hud_dev = 0;
 
 static void put_be16(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)(v >> 8);
@@ -65,6 +66,10 @@ static void on_most_msg(const VMost_Msg_t *msg, void *user_data) {
     printf("[RX #%d] dev=0x%04x fb=0x%02x inst=0x%02x func=0x%04x op=0x%02x len=%u type=%u\n",
            g_rx_count, msg->dev_addr, msg->fblock_id, msg->inst_id,
            msg->func_id, msg->op_type, msg->data_len, msg->reserved_14);
+    if (msg->fblock_id == HUD_FBLOCK_ID && msg->inst_id == HUD_INST_ID &&
+        msg->dev_addr != 0 && msg->dev_addr != 0xFFFF) {
+        g_discovered_hud_dev = msg->dev_addr;
+    }
     if (msg->data && msg->data_len > 0 && msg->data_len <= 4096) {
         printf("        hex:");
         for (uint16_t i = 0; i < msg->data_len && i < 64; i++) {
@@ -98,6 +103,10 @@ static int all_test_created(void) {
 
 static int mhp_is_ready(void) {
     return g_mhp_ready != 0;
+}
+
+static int hud_dev_discovered(void) {
+    return g_discovered_hud_dev != 0 && g_discovered_hud_dev != 0xFFFF;
 }
 
 static void pump_until(int fd, int duration_ms, int (*pred)(void)) {
@@ -246,7 +255,7 @@ static int send_mhp_conn(uint16_t hud_dev, int open) {
                          0, buf, sizeof(buf));
 }
 
-static uint16_t find_hud_dev(void) {
+static uint16_t find_hud_dev(int fd) {
     VMost_FBlock_Registration_t *regs = calloc(1024, sizeof(VMost_FBlock_Registration_t));
     uint32_t cnt = 0;
     uint16_t found = 0;
@@ -260,7 +269,21 @@ static uint16_t find_hud_dev(void) {
         }
     }
     free(regs);
-    return found ? found : 0x0101;
+    if (found) return found;
+
+    if (fd >= 0) {
+        if (!hud_dev_discovered()) {
+            printf("Auto-probing 0x82/0x00 logical dev_addr via 0xFFFF FktIDs GET...\n");
+            send_msg(0xFFFF, HUD_FBLOCK_ID, HUD_INST_ID, 0x0000, VMOST_OP_GET, NULL, 0);
+            pump_until(fd, 600, hud_dev_discovered);
+        }
+        if (hud_dev_discovered()) {
+            printf("Discovered HUD 0x82/0x00 dev_addr=0x%04x\n", (unsigned)g_discovered_hud_dev);
+            return g_discovered_hud_dev;
+        }
+    }
+    printf("HUD 0x82/0x00 dev_addr not discovered; falling back to 0x0101\n");
+    return 0x0101;
 }
 
 static int parse_hex_bytes(const char *hex, uint8_t *out, size_t max_len, uint16_t *out_len) {
@@ -484,8 +507,6 @@ int main(int argc, char **argv) {
     }
 
     if (mode_test_draw) {
-        if (draw_dev == 0) draw_dev = find_hud_dev();
-        printf("\n=== TEST DRAW on dev=0x%04x (0x82/0x00) ===\n", draw_dev);
         memset((void *)g_created_inst, 0, sizeof(g_created_inst));
         memset((void *)g_created_seen, 0, sizeof(g_created_seen));
         g_mhp_ready = 0;
@@ -495,6 +516,9 @@ int main(int argc, char **argv) {
         int s_82 = vmostFblockShadowRegister(HUD_FBLOCK_ID, HUD_INST_ID);
         printf("Shadows: 0xF1/06->%d, 0xF1/00->%d, 0x82/00->%d\n", s_f1_6, s_f1_0, s_82);
         pump_events(fd, 250);
+
+        if (draw_dev == 0) draw_dev = find_hud_dev(fd);
+        printf("\n=== TEST DRAW on dev=0x%04x (0x82/0x00) ===\n", draw_dev);
 
         send_mhp_conn(draw_dev, 1);
         pump_until(fd, 1200, mhp_is_ready);

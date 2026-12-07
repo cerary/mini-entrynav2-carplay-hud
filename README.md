@@ -194,13 +194,28 @@ export RUNTIME_LIB=/path/to/entrynav2/usr/local/lib
 
 - **方案 A：纯内存临时测试（熄火/重启即恢复原厂）**
 
+> **⚠️ 切勿直接执行 `systemctl restart CARPLAY.service`！**
+> EntryNav2 原厂 `CARPLAY.service` 配置了 `KillMode=none`，直接 `restart` 不会结束正在运行的老 `CARPLAY` 进程；新实例启动后注册 MOST `0x24/0x70` 会因重复注册抛出 `vmostcpp::RegistrationException (VMOST_ERR_DUPLICATE)` 并触发 **`SIGABRT`（core-dump）**。必须先 `stop` 并等待旧进程完全退出后再 `start`。
+
 ```sh
+# 1. 上传到 /tmp（先可选用 hud_probe --probe-read / --test-draw 验证 HUD 通道；不传地址会自动通过 0xFFFF 探测真实 dev_addr）
 scp build/hud_bridge build/carplay-shim.so build/hud_probe build/rgd_listen root@169.254.1.0:/tmp/
+
+# 2. 在车机 SSH 中安装纯内存 systemd drop-in 并安全重启 CARPLAY
 chmod 0755 /tmp/hud_bridge /tmp/carplay-shim.so /tmp/hud_probe /tmp/rgd_listen
 cp systemd/hud-bridge.service /run/systemd/system/hud-bridge.service
 mkdir -p /run/systemd/system/CARPLAY.service.d
 cp systemd/CARPLAY.service.d/hud-shim.conf /run/systemd/system/CARPLAY.service.d/hud-shim.conf
-systemctl daemon-reload && systemctl start hud-bridge.service && systemctl restart CARPLAY.service
+systemctl daemon-reload
+systemctl start hud-bridge.service
+
+# 先停服务并清掉旧 CARPLAY 进程（规避 KillMode=none 导致的 VMOST_ERR_DUPLICATE SIGABRT）
+systemctl stop CARPLAY.service || true
+for p in $(pidof CARPLAY 2>/dev/null); do kill -TERM "$p" 2>/dev/null || true; done
+i=0; while [ "$i" -lt 25 ] && [ -n "$(pidof CARPLAY 2>/dev/null)" ]; do sleep 0.2 2>/dev/null || sleep 1; i=$((i + 1)); done
+for p in $(pidof CARPLAY 2>/dev/null); do kill -KILL "$p" 2>/dev/null || true; done
+sleep 1
+systemctl start CARPLAY.service
 ```
 
 - **方案 B：受控持久化（开机自启）**

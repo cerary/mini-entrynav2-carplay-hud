@@ -193,13 +193,28 @@ export RUNTIME_LIB=/path/to/entrynav2/usr/local/lib
 
 - **Option A: RAM-Only Testing (Reverts completely on reboot)**
 
+> **⚠️ Do NOT run bare `systemctl restart CARPLAY.service`!**
+> EntryNav2's stock `CARPLAY.service` sets `KillMode=none`, so `systemctl restart` leaves the existing `CARPLAY` process running and holding MOST `0x24/0x70`. The new instance immediately throws `vmostcpp::RegistrationException (VMOST_ERR_DUPLICATE)` and crashes with **`SIGABRT` (core-dump)**. Always stop the unit and wait for old `CARPLAY` PIDs to exit before starting it again.
+
 ```sh
+# 1. Copy binaries to /tmp (optionally run hud_probe --probe-read / --test-draw first; omitting dev_addr auto-discovers 0x82/0x00 via 0xFFFF)
 scp build/hud_bridge build/carplay-shim.so build/hud_probe build/rgd_listen root@169.254.1.0:/tmp/
+
+# 2. On the head unit over SSH: install RAM-only units and cleanly restart CARPLAY
 chmod 0755 /tmp/hud_bridge /tmp/carplay-shim.so /tmp/hud_probe /tmp/rgd_listen
 cp systemd/hud-bridge.service /run/systemd/system/hud-bridge.service
 mkdir -p /run/systemd/system/CARPLAY.service.d
 cp systemd/CARPLAY.service.d/hud-shim.conf /run/systemd/system/CARPLAY.service.d/hud-shim.conf
-systemctl daemon-reload && systemctl start hud-bridge.service && systemctl restart CARPLAY.service
+systemctl daemon-reload
+systemctl start hud-bridge.service
+
+# Stop CARPLAY cleanly before starting (avoids KillMode=none -> VMOST_ERR_DUPLICATE SIGABRT)
+systemctl stop CARPLAY.service || true
+for p in $(pidof CARPLAY 2>/dev/null); do kill -TERM "$p" 2>/dev/null || true; done
+i=0; while [ "$i" -lt 25 ] && [ -n "$(pidof CARPLAY 2>/dev/null)" ]; do sleep 0.2 2>/dev/null || sleep 1; i=$((i + 1)); done
+for p in $(pidof CARPLAY 2>/dev/null); do kill -KILL "$p" 2>/dev/null || true; done
+sleep 1
+systemctl start CARPLAY.service
 ```
 
 - **Option B: Guarded Persistent Install**

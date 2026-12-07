@@ -58,6 +58,7 @@ static int    g_log_clients[HUD_LOG_MAX_CLIENTS] = { -1, -1, -1, -1 };
 static uint16_t g_created_inst[H_MAX];
 static volatile int g_created_seen[H_MAX];
 static volatile int g_mhp_ready = 0;
+static volatile uint16_t g_discovered_hud_dev = 0;
 static volatile uint16_t g_queried_w = 0;
 static volatile uint16_t g_queried_h = 0;
 static volatile uint16_t g_queried_inst = 0;
@@ -356,6 +357,10 @@ static void on_most_msg(const VMost_Msg_t *msg, void *user_data) {
     }
 
     if (msg->fblock_id == HUD_FBLOCK_ID) {
+        if (msg->inst_id == HUD_INST_ID &&
+            msg->dev_addr != 0 && msg->dev_addr != 0xFFFF) {
+            g_discovered_hud_dev = msg->dev_addr;
+        }
         if (msg->op_type == VMOST_OP_ERROR || msg->op_type == 0x09) {
             char hex[32];
             size_t hpos = 0;
@@ -474,6 +479,10 @@ static int send_msg_type(uint16_t dev_addr, uint8_t fb, uint8_t inst, uint16_t f
 
 static int mhp_is_ready(void) {
     return g_mhp_ready != 0;
+}
+
+static int hud_dev_discovered(void) {
+    return g_discovered_hud_dev != 0 && g_discovered_hud_dev != 0xFFFF;
 }
 
 static int all_core_created(void) {
@@ -647,7 +656,7 @@ static void draw_poly_list(uint16_t dev, uint16_t inst_id,
     }
 }
 
-static uint16_t find_hud_dev(void) {
+static uint16_t discover_hud_dev(int vmost_fd) {
     VMost_FBlock_Registration_t *regs = calloc(1024, sizeof(VMost_FBlock_Registration_t));
     uint32_t cnt = 0;
     uint16_t found = 0;
@@ -661,7 +670,21 @@ static uint16_t find_hud_dev(void) {
         }
     }
     free(regs);
-    return found ? found : 0x0101;
+    if (found) return found;
+
+    if (hud_dev_discovered()) {
+        return g_discovered_hud_dev;
+    }
+    if (vmost_fd >= 0) {
+        send_msg_type(0xFFFF, HUD_FBLOCK_ID, HUD_INST_ID, 0x0000, VMOST_OP_GET, 0, NULL, 0);
+        pump_until(vmost_fd, 600, hud_dev_discovered);
+        if (hud_dev_discovered()) {
+            bridge_log("Discovered HUD 0x82/0x00 dev=0x%04x via 0xFFFF FktIDs GET",
+                       (unsigned)g_discovered_hud_dev);
+            return g_discovered_hud_dev;
+        }
+    }
+    return 0x0101;
 }
 
 static void hud_session_close(int vmost_fd) {
@@ -713,16 +736,16 @@ static int hud_session_open(int vmost_fd, uint16_t dev_override) {
     g_hud_error_seen = 0;
     g_hud_err_streak = 0;
 
-    uint16_t dev = dev_override ? dev_override : find_hud_dev();
-    g_hud.dev = dev;
-
     int s1 = vmostFblockShadowRegister(0xF1, 0x06);
     int s2 = vmostFblockShadowRegister(0xF1, 0x00);
     int s3 = vmostFblockShadowRegister(HUD_FBLOCK_ID, HUD_INST_ID);
     g_hud.shadows_reg = 1;
+    pump_until(vmost_fd, 250, NULL);
+
+    uint16_t dev = dev_override ? dev_override : discover_hud_dev(vmost_fd);
+    g_hud.dev = dev;
     bridge_log("Opening HUD session dev=0x%04x shadows=(%d,%d,%d)",
                (unsigned)dev, s1, s2, s3);
-    pump_until(vmost_fd, 250, NULL);
 
     send_mhp_conn(dev, 1);
     pump_until(vmost_fd, 300, mhp_is_ready);

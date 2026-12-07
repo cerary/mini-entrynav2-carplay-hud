@@ -264,6 +264,24 @@ int main(void) {
     }
     assert(g_log_ring_head == before_unrelated);
 
+    /* Case 5: HUD dev_addr discovery falls back to 0x0101 and learns non-0x0101 replies */
+    g_discovered_hud_dev = 0;
+    assert(discover_hud_dev(-1) == 0x0101);
+
+    uint8_t fkt_payload[2] = { 0x00, 0x32 };
+    VMost_Msg_t fkt_reply;
+    memset(&fkt_reply, 0, sizeof(fkt_reply));
+    fkt_reply.dev_addr = 0x0104;
+    fkt_reply.fblock_id = HUD_FBLOCK_ID;
+    fkt_reply.inst_id = HUD_INST_ID;
+    fkt_reply.func_id = 0x0000;
+    fkt_reply.op_type = VMOST_OP_STATUS;
+    fkt_reply.data_len = sizeof(fkt_payload);
+    fkt_reply.data = fkt_payload;
+    on_most_msg(&fkt_reply, NULL);
+    assert(discover_hud_dev(-1) == 0x0104);
+    assert(g_hud_error_seen == 0);
+
     printf("test_hud_bridge: ALL TESTS PASSED\n");
     return 0;
 }
