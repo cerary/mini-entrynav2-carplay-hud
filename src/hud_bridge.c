@@ -658,9 +658,11 @@ static void draw_poly_list(uint16_t dev, uint16_t inst_id,
             }
             send_hud_circle(dev, inst_id, p);
         } else {
-            if ((int)p->fill_mode != cur_fm) {
-                send_hud_u16_u8(dev, HUD_FUNC_IMAGE_SET_FILL_MODE, VMOST_OP_START_RESULT, inst_id, p->fill_mode);
-                cur_fm = p->fill_mode;
+            /* Factory apnnavc rejects FillMode outside {2,3} (-102); never emit 0. */
+            uint8_t fm = (p->fill_mode == 3) ? 3 : 2;
+            if ((int)fm != cur_fm) {
+                send_hud_u16_u8(dev, HUD_FUNC_IMAGE_SET_FILL_MODE, VMOST_OP_START_RESULT, inst_id, fm);
+                cur_fm = fm;
             }
             if ((int)p->fill_color != cur_fc) {
                 send_hud_u16_u8(dev, HUD_FUNC_IMAGE_SET_FILL_COLOR, VMOST_OP_START_RESULT, inst_id, p->fill_color);

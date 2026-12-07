@@ -563,7 +563,8 @@ static void add_poly(HudPolygonCmd *arr, uint8_t *cnt,
     c->kind = HUD_CMD_POLYGON;
     c->color = color;
     c->line_width = lw;
-    c->fill_mode = (poly_mode == HUD_POLY_FILL) ? 3 : 0;
+    /* Factory apnnavc DisplayImageAddPolygon only accepts fill_mode {2,3}. */
+    c->fill_mode = (poly_mode == HUD_POLY_FILL) ? 3 : 2;
     c->fill_color = color;
     c->poly_mode = poly_mode;
     c->num_pts = qn;
@@ -601,7 +602,7 @@ static void add_circle(HudPolygonCmd *arr, uint8_t *cnt,
     c->kind = HUD_CMD_CIRCLE;
     c->color = color;
     c->line_width = lw;
-    c->fill_mode = 0;
+    c->fill_mode = 2; /* unused for 0x021E; keep inside factory {2,3} domain */
     c->fill_color = color;
     c->circle_type = circle_type;
     c->cx = clamp_u16(cx, 1, max_x);
