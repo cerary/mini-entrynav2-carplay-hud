@@ -543,12 +543,15 @@ static int send_hud_create(uint16_t dev, uint16_t handle, uint8_t type, uint8_t 
                          VMOST_OP_START_RES_ACK, 2, buf, (uint16_t)(6 + nlen));
 }
 
-static int send_hud_add_item(uint16_t dev, uint16_t handle, uint16_t frame_id, uint8_t pos, uint16_t item_id) {
+/* Matches EntryNav2 factory apnnavc 0x022B templates:
+ * [frame_id(2B), item_id(2B), pos(1B, 0x00), role(2B)].
+ */
+static int send_hud_add_item(uint16_t dev, uint16_t frame_id, uint16_t item_id, uint8_t pos, uint16_t role) {
     uint8_t buf[7];
-    put_be16(buf, handle);
-    put_be16(buf + 2, frame_id);
+    put_be16(buf, frame_id);
+    put_be16(buf + 2, item_id);
     buf[4] = pos;
-    put_be16(buf + 5, item_id);
+    put_be16(buf + 5, role);
     return send_msg_type(dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_FRAME_ADD_ITEM,
                          VMOST_OP_START_RES_ACK, 2, buf, sizeof(buf));
 }
@@ -800,13 +803,13 @@ static int hud_session_open(int vmost_fd, uint16_t dev_override) {
     g_hud_opening = 0;
     g_factory_busy_until_ms = 0;
 
-    send_hud_add_item(dev, 20, g_hud.frame_id, 0x14, g_hud.dist_id);
-    send_hud_add_item(dev, 21, g_hud.frame_id, 0x14, g_hud.unit_id);
-    send_hud_add_item(dev, 22, g_hud.frame_id, 0x14, g_hud.street_id);
-    send_hud_add_item(dev, 23, g_hud.frame_id, 0x14, g_hud.icon1_id);
-    if (g_hud.icon2_id) send_hud_add_item(dev, 24, g_hud.frame_id, 0x14, g_hud.icon2_id);
-    if (g_hud.lane1_id) send_hud_add_item(dev, 25, g_hud.frame_id, 0x14, g_hud.lane1_id);
-    if (g_hud.lane2_id) send_hud_add_item(dev, 26, g_hud.frame_id, 0x14, g_hud.lane2_id);
+    send_hud_add_item(dev, g_hud.frame_id, g_hud.dist_id,   0x00, HUD_FRAME_ROLE_DISTANCE);
+    send_hud_add_item(dev, g_hud.frame_id, g_hud.unit_id,   0x00, HUD_FRAME_ROLE_UNIT);
+    send_hud_add_item(dev, g_hud.frame_id, g_hud.street_id, 0x00, HUD_FRAME_ROLE_COMING_STREET);
+    send_hud_add_item(dev, g_hud.frame_id, g_hud.icon1_id,  0x00, HUD_FRAME_ROLE_IMAGE);
+    if (g_hud.icon2_id) send_hud_add_item(dev, g_hud.frame_id, g_hud.icon2_id, 0x00, HUD_FRAME_ROLE_IMAGE);
+    if (g_hud.lane1_id) send_hud_add_item(dev, g_hud.frame_id, g_hud.lane1_id, 0x00, HUD_FRAME_ROLE_IMAGE);
+    if (g_hud.lane2_id) send_hud_add_item(dev, g_hud.frame_id, g_hud.lane2_id, 0x00, HUD_FRAME_ROLE_IMAGE);
 
     send_hud_u16(dev, HUD_FUNC_IMAGE_GET_SIZE, VMOST_OP_START_RES_ACK, g_hud.icon1_id);
     if (g_hud.lane1_id) {

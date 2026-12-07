@@ -335,6 +335,30 @@ int main(void) {
     on_most_msg(&mhp_rx, NULL);
     assert(g_mhp_ready == 1);
 
+    /* Case 7: CREATE_INSTANCE TextArea type and FRAME_ADD_ITEM (0x022B) match factory apnnavc */
+    assert(HUD_TYPE_TEXTAREA == 0x01);
+    assert(send_hud_create(0x0101, H_DIST, HUD_TYPE_TEXTAREA, 0x00, "Distance") == 0);
+    assert(g_bus.last_func_id == HUD_FUNC_CREATE_INSTANCE);
+    assert(g_bus.last_op_type == VMOST_OP_START_RES_ACK);
+    assert(g_bus.last_msg_type == 2);
+    assert(g_bus.last_data[0] == 0x00 && g_bus.last_data[1] == H_DIST);
+    assert(g_bus.last_data[2] == 0x01 && g_bus.last_data[3] == 0x00);
+
+    assert(send_hud_add_item(0x0101, 0x0001, 0x0002, 0x00, HUD_FRAME_ROLE_COMING_STREET) == 0);
+    assert(g_bus.last_dev_addr == 0x0101);
+    assert(g_bus.last_fblock_id == HUD_FBLOCK_ID);
+    assert(g_bus.last_inst_id == HUD_INST_ID);
+    assert(g_bus.last_func_id == HUD_FUNC_FRAME_ADD_ITEM);
+    assert(g_bus.last_op_type == VMOST_OP_START_RES_ACK);
+    assert(g_bus.last_msg_type == 2);
+    assert(g_bus.last_data_len == 7);
+    static const uint8_t expected_add_street[7] = { 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x03 };
+    assert(memcmp(g_bus.last_data, expected_add_street, 7) == 0);
+
+    assert(send_hud_add_item(0x0101, 0x0001, 0x0005, 0x00, HUD_FRAME_ROLE_IMAGE) == 0);
+    static const uint8_t expected_add_icon[7] = { 0x00, 0x01, 0x00, 0x05, 0x00, 0x00, 0x04 };
+    assert(memcmp(g_bus.last_data, expected_add_icon, 7) == 0);
+
     printf("test_hud_bridge: ALL TESTS PASSED\n");
     return 0;
 }

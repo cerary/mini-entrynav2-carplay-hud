@@ -65,15 +65,23 @@ typedef struct {
 #define HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS  0x0220 /* OpType 0x06: UWord instId */
 #define HUD_FUNC_POTI_SET_TYPE           0x0226 /* OpType 0x06 */
 #define HUD_FUNC_POTI_SET_RANGE          0x0229 /* OpType 0x06 */
-#define HUD_FUNC_FRAME_ADD_ITEM          0x022B /* OpType 0x06: UWord handle, UWord frameId, UByte pos(0x14), UWord itemId */
+#define HUD_FUNC_FRAME_ADD_ITEM          0x022B /* OpType 0x06: UWord frameId, UWord itemId, UByte pos(0x00), UWord role */
 #define HUD_FUNC_TERMINAL_INTERFACE      0x0300 /* MHP Packetizer flush target */
+#define HUD_FUNC_HUD_SELECTION           0x0C01 /* OpType 0x01 GET -> UWord CHUDSelection display-item bitmask */
 #define HUD_FUNC_IMAGE_GET_SIZE          0x0C04 /* OpType 0x06: UWord instId */
 
-/* Instance types for HUD_FUNC_CREATE_INSTANCE (0x0200) */
-#define HUD_TYPE_TEXTAREA                0x03   /* sub=0x00: "Distance", "Unit", "ComingStreet" */
+/* Instance types for HUD_FUNC_CREATE_INSTANCE (0x0200), verified from EntryNav2 apnnavc */
+#define HUD_TYPE_TEXTAREA                0x01   /* sub=0x00: "Distance", "Unit", "ComingStreet" */
 #define HUD_TYPE_IMAGE                   0x04   /* sub=0x00: "1.GuidingIcon", "2.GuidingIcon" */
 #define HUD_TYPE_POTENTIOMETER           0x07   /* sub=0x02: BarGraph */
 #define HUD_TYPE_FRAME                   0x08   /* sub=0x00: "TopFrame" */
+
+/* Child item role codes for HUD_FUNC_FRAME_ADD_ITEM (0x022B), verified from EntryNav2 apnnavc */
+#define HUD_FRAME_ROLE_UNIT              0x0002
+#define HUD_FRAME_ROLE_COMING_STREET     0x0003
+#define HUD_FRAME_ROLE_IMAGE             0x0004 /* GuidingIcon / LaneGuidance */
+#define HUD_FRAME_ROLE_DISTANCE          0x0005
+#define HUD_FRAME_ROLE_BARGRAPH          0x0006
 
 typedef void (*VMost_NetEventCb)(uint32_t net_event);
 typedef void (*VMost_NetEventCbExt)(uint32_t net_event, void *user_data);

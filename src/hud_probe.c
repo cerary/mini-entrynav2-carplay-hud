@@ -179,12 +179,15 @@ static int send_hud_create(uint16_t dev, uint16_t handle, uint8_t type, uint8_t 
                          VMOST_OP_START_RES_ACK, 2, buf, (uint16_t)(6 + nlen));
 }
 
-static int send_hud_add_item(uint16_t dev, uint16_t handle, uint16_t frame_id, uint8_t pos, uint16_t item_id) {
+/* Matches EntryNav2 factory apnnavc 0x022B templates:
+ * [frame_id(2B), item_id(2B), pos(1B, 0x00), role(2B)].
+ */
+static int send_hud_add_item(uint16_t dev, uint16_t frame_id, uint16_t item_id, uint8_t pos, uint16_t role) {
     uint8_t buf[7];
-    put_be16(buf, handle);
-    put_be16(buf + 2, frame_id);
+    put_be16(buf, frame_id);
+    put_be16(buf + 2, item_id);
     buf[4] = pos;
-    put_be16(buf + 5, item_id);
+    put_be16(buf + 5, role);
     return send_msg_type(dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_FRAME_ADD_ITEM,
                          VMOST_OP_START_RES_ACK, 2, buf, sizeof(buf));
 }
@@ -525,6 +528,10 @@ int main(int argc, char **argv) {
         if (draw_dev == 0) draw_dev = find_hud_dev(fd);
         printf("\n=== TEST DRAW on dev=0x%04x (0x82/0x00) ===\n", draw_dev);
 
+        /* Read-only CHUDSelection (0x0C01) display-item bitmask for diagnostics */
+        send_msg(draw_dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_HUD_SELECTION, VMOST_OP_GET, NULL, 0);
+        pump_events(fd, 250);
+
         send_mhp_open(draw_dev);
         pump_until(fd, 1200, mhp_is_ready);
         printf("MHP ready=%d\n", g_mhp_ready);
@@ -557,10 +564,10 @@ int main(int argc, char **argv) {
                frame_id, dist_id, unit_id, street_id, icon_id);
 
         if (frame_id && dist_id && unit_id && street_id && icon_id) {
-            send_hud_add_item(draw_dev, 10, frame_id, 0x14, dist_id);
-            send_hud_add_item(draw_dev, 11, frame_id, 0x14, unit_id);
-            send_hud_add_item(draw_dev, 12, frame_id, 0x14, street_id);
-            send_hud_add_item(draw_dev, 13, frame_id, 0x14, icon_id);
+            send_hud_add_item(draw_dev, frame_id, dist_id,   0x00, HUD_FRAME_ROLE_DISTANCE);
+            send_hud_add_item(draw_dev, frame_id, unit_id,   0x00, HUD_FRAME_ROLE_UNIT);
+            send_hud_add_item(draw_dev, frame_id, street_id, 0x00, HUD_FRAME_ROLE_COMING_STREET);
+            send_hud_add_item(draw_dev, frame_id, icon_id,   0x00, HUD_FRAME_ROLE_IMAGE);
 
             send_hud_u16(draw_dev, HUD_FUNC_IMAGE_GET_SIZE, VMOST_OP_START_RES_ACK, icon_id);
             send_hud_u16(draw_dev, HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS, VMOST_OP_START_RES_ACK, icon_id);
