@@ -50,19 +50,20 @@ typedef struct {
 #define HUD_INST_ID             0x00
 
 #define HUD_FUNC_CREATE_INSTANCE         0x0200 /* OpType 0x06: UWord handle, UByte type, UByte sub, MOSTString name -> ResultAck(0x0D): UWord handle, UWord instId */
+#define HUD_FUNC_GET_INSTANCE            0x0201 /* OpType 0x06: UWord handle, MOSTString name -> ResultAck(0x0D): UWord handle, UWord instId */
 #define HUD_FUNC_RELEASE_INSTANCE        0x0203 /* OpType 0x06: UWord instId */
-#define HUD_FUNC_SET_VISIBILITY          0x0204 /* OpType 0x06: UWord instId, UByte visible */
+#define HUD_FUNC_SET_VISIBILITY          0x0204 /* OpType 0x08: UWord instId, UByte visible */
 #define HUD_FUNC_IS_VISIBLE              0x0205 /* OpType 0x06: UWord instId */
-#define HUD_FUNC_SWITCH_VISIBILITY       0x020E /* OpType 0x06: UWord instId1, UWord instId2 */
-#define HUD_FUNC_TEXTAREA_SET_TEXT       0x0210 /* OpType 0x06: UWord instId, MOSTString text ([0x01][ascii][0x00]) */
+#define HUD_FUNC_SWITCH_VISIBILITY       0x020E /* OpType 0x08: UWord instIdOff, UWord instIdOn */
+#define HUD_FUNC_TEXTAREA_SET_TEXT       0x0210 /* OpType 0x06: UWord instId, MOSTString text ([0x01][ascii][0x00] or [0x00][utf16be][0x0000]) */
 #define HUD_FUNC_IMAGE_SET_LINE_COLOR    0x0218 /* OpType 0x00: UWord instId, UByte color */
-#define HUD_FUNC_IMAGE_SET_LINE_WIDTH    0x0219 /* OpType 0x06: UWord instId, UByte width */
+#define HUD_FUNC_IMAGE_SET_LINE_WIDTH    0x0219 /* OpType 0x08: UWord instId, UByte width */
 #define HUD_FUNC_IMAGE_SET_FILL_COLOR    0x021B /* OpType 0x08: UWord instId, UByte color */
 #define HUD_FUNC_IMAGE_SET_FILL_MODE     0x021C /* OpType 0x08: UWord instId, UByte mode */
-#define HUD_FUNC_IMAGE_ADD_POLYGON       0x021D /* OpType 0x06: UWord instId, UWord zero, UByte polyMode, UByte nPts, (UWord x, UWord y)* */
-#define HUD_FUNC_IMAGE_ADD_CIRCLE        0x021E /* OpType 0x06: UWord instId, UWord zero, UByte circleType(1=full,2=fill,3=arc), UWord cx, UWord cy, UWord r, ULong start_01deg, ULong end_01deg */
-#define HUD_FUNC_IMAGE_ADD_CIRCLE_DIA    0x021F /* OpType 0x06: Circle by diameter */
-#define HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS  0x0220 /* OpType 0x06: UWord instId */
+#define HUD_FUNC_IMAGE_ADD_POLYGON       0x021D /* OpType 0x08: UWord instId, UWord zero, UByte polyMode, UByte nPts, (UWord x, UWord y)* */
+#define HUD_FUNC_IMAGE_ADD_CIRCLE        0x021E /* OpType 0x08: UWord instId, UWord zero, UByte circleType(1=full,2=fill,3=arc), UWord cx, UWord cy, UWord r, ULong start_01deg, ULong end_01deg */
+#define HUD_FUNC_IMAGE_ADD_CIRCLE_DIA    0x021F /* OpType 0x08: Circle by diameter */
+#define HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS  0x0220 /* OpType 0x08: UWord instId */
 #define HUD_FUNC_POTI_SET_TYPE           0x0226 /* OpType 0x06 */
 #define HUD_FUNC_POTI_SET_RANGE          0x0229 /* OpType 0x06 */
 #define HUD_FUNC_FRAME_ADD_ITEM          0x022B /* OpType 0x06: UWord frameId, UWord itemId, UByte pos(0x00), UWord role */

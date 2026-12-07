@@ -45,16 +45,24 @@ typedef struct {
 } NmeArrayU8;
 
 typedef int (*CinemoCreateIAP_fn)(void **out_iap);
+typedef uint32_t (*ICinemoIAP_AddRef_fn)(void *iap);
+typedef uint32_t (*ICinemoIAP_Release_fn)(void *iap);
 typedef int (*ICinemoIAP_StartRGD_fn)(void *iap, uint32_t count, const uint16_t *comp_ids);
 typedef int (*NmeEncode_fn)(const void *msg_this, NmeArrayU8 *out_arr);
 typedef int (*NmeDecode_fn)(void *msg_this, const uint8_t *buf, int len);
 
 static CinemoCreateIAP_fn      orig_CinemoCreateIAP = NULL;
+static ICinemoIAP_AddRef_fn    sym_AddRef           = NULL;
+static ICinemoIAP_Release_fn   sym_Release          = NULL;
 static ICinemoIAP_StartRGD_fn  sym_StartRGD         = NULL;
 static NmeEncode_fn            orig_Encode          = NULL;
 static NmeDecode_fn            orig_Decode          = NULL;
 
-static void * volatile g_iap_ptr = NULL;
+static pthread_mutex_t g_iap_mu  = PTHREAD_MUTEX_INITIALIZER;
+static void           *g_iap_ptr = NULL;
+static int             g_iap_refed = 0;
+static uint32_t        g_iap_gen = 0;
+static volatile int    g_is_carplay = 0;
 static volatile int    g_debug_log = 0;
 
 /* Ring buffer for non-blocking RX handoff to background sender thread */
@@ -112,18 +120,58 @@ static void shim_log(const char *fmt, ...) {
 
 }
 
+static uint64_t shim_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static int is_carplay_process(void) {
+    char exe[256];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n <= 0) return 0;
+    exe[n] = '\0';
+    const char *base = strrchr(exe, '/');
+    base = base ? base + 1 : exe;
+    return strcmp(base, "CARPLAY") == 0;
+}
+
 static void resolve_syms(void) {
+    g_is_carplay = is_carplay_process();
     const char *dbg = getenv("HUD_SHIM_LOG");
     if (dbg && dbg[0] == '1') g_debug_log = 1;
 
     orig_CinemoCreateIAP = (CinemoCreateIAP_fn)dlsym(RTLD_NEXT, "CinemoCreateIAP");
     orig_Encode = (NmeEncode_fn)dlsym(RTLD_NEXT, "_ZNK14NmeIAP2Message6EncodeER8NmeArrayIhE");
     orig_Decode = (NmeDecode_fn)dlsym(RTLD_NEXT, "_ZN14NmeIAP2Message6DecodeEPKhi");
-    sym_StartRGD = (ICinemoIAP_StartRGD_fn)dlsym(RTLD_DEFAULT, "ICinemoIAP_StartRouteGuidanceUpdates");
+    if (g_is_carplay) {
+        sym_AddRef = (ICinemoIAP_AddRef_fn)dlsym(RTLD_DEFAULT, "ICinemoIAP_AddRef");
+        sym_Release = (ICinemoIAP_Release_fn)dlsym(RTLD_DEFAULT, "ICinemoIAP_Release");
+        sym_StartRGD = (ICinemoIAP_StartRGD_fn)dlsym(RTLD_DEFAULT, "ICinemoIAP_StartRouteGuidanceUpdates");
+        shim_log("init: CreateIAP=%p Encode=%p Decode=%p StartRGD=%p AddRef=%p Release=%p",
+                 (void *)orig_CinemoCreateIAP, (void *)orig_Encode,
+                 (void *)orig_Decode, (void *)sym_StartRGD,
+                 (void *)sym_AddRef, (void *)sym_Release);
+    }
+}
 
-    shim_log("init: CreateIAP=%p Encode=%p Decode=%p StartRGD=%p",
-             (void *)orig_CinemoCreateIAP, (void *)orig_Encode,
-             (void *)orig_Decode, (void *)sym_StartRGD);
+static void *acquire_iap_ref(uint32_t *out_gen, int *out_refcounted) {
+    if (out_refcounted) *out_refcounted = 0;
+    pthread_mutex_lock(&g_iap_mu);
+    void *iap = g_iap_ptr;
+    if (out_gen) *out_gen = g_iap_gen;
+    if (iap && sym_AddRef && sym_Release) {
+        sym_AddRef(iap);
+        if (out_refcounted) *out_refcounted = 1;
+    }
+    pthread_mutex_unlock(&g_iap_mu);
+    return iap;
+}
+
+static void release_iap_ref(void *iap, int refcounted) {
+    if (iap && refcounted && sym_Release) {
+        sym_Release(iap);
+    }
 }
 
 static void send_dgram_packet(const uint8_t *buf, uint16_t len) {
@@ -141,44 +189,23 @@ static void send_dgram_packet(const uint8_t *buf, uint16_t len) {
     (void)rc;
 }
 
+enum {
+    RGD_SCHED_IDLE = 0,
+    RGD_SCHED_TRYING = 1,
+    RGD_SCHED_WAIT_REFRESH = 2
+};
+
 static void *worker_main(void *arg) {
     (void)arg;
+    int rgd_state = RGD_SCHED_IDLE;
+    int rgd_attempt = 0;
+    uint32_t rgd_gen = 0;
+    uint64_t rgd_due_ms = 0;
+
     while (1) {
         int did_work = 0;
 
-        if (__sync_bool_compare_and_swap(&g_start_rgd_pending, 1, 0)) {
-            usleep(500 * 1000);
-            void *iap = g_iap_ptr;
-            if (!sym_StartRGD) {
-                sym_StartRGD = (ICinemoIAP_StartRGD_fn)dlsym(RTLD_DEFAULT, "ICinemoIAP_StartRouteGuidanceUpdates");
-            }
-            if (iap && sym_StartRGD) {
-                uint16_t comp_id = g_rgd_comp_id;
-                int rc = -1;
-                for (int attempt = 0; attempt < 3; attempt++) {
-                    rc = sym_StartRGD(iap, 1, &comp_id);
-                    shim_log("StartRGD#%d(iap=%p, comp=%u) -> %d", attempt + 1, iap, comp_id, rc);
-                    if (rc == 0) break;
-                    usleep(800 * 1000);
-                    iap = g_iap_ptr;
-                    if (!iap) break;
-                }
-                if (rc == 0) {
-                    for (int w = 0; w < 25; w++) {
-                        if (g_got_52xx || g_start_rgd_pending) break;
-                        usleep(100 * 1000);
-                    }
-                    if (!g_got_52xx && !g_start_rgd_pending && g_iap_ptr == iap) {
-                        rc = sym_StartRGD(iap, 1, &comp_id);
-                        shim_log("StartRGD-refresh(iap=%p, comp=%u) -> %d", iap, comp_id, rc);
-                    }
-                }
-            } else {
-                shim_log("StartRGD skipped: iap=%p sym=%p", iap, (void *)sym_StartRGD);
-            }
-            did_work = 1;
-        }
-
+        /* Always drain RX ring buffer first so 0x52xx never stalls behind StartRGD timers */
         while (1) {
             uint8_t local_buf[RING_MAX_BYTES];
             uint16_t local_len = 0;
@@ -204,6 +231,58 @@ static void *worker_main(void *arg) {
             }
         }
 
+        if (__sync_bool_compare_and_swap(&g_start_rgd_pending, 1, 0)) {
+            rgd_state = RGD_SCHED_TRYING;
+            rgd_attempt = 0;
+            rgd_gen = 0;
+            rgd_due_ms = shim_now_ms() + 500ULL;
+            did_work = 1;
+        }
+
+        if (rgd_state == RGD_SCHED_WAIT_REFRESH && g_got_52xx) {
+            rgd_state = RGD_SCHED_IDLE;
+        }
+
+        if (rgd_state != RGD_SCHED_IDLE && shim_now_ms() >= rgd_due_ms) {
+            did_work = 1;
+            if (!sym_StartRGD) {
+                sym_StartRGD = (ICinemoIAP_StartRGD_fn)dlsym(RTLD_DEFAULT, "ICinemoIAP_StartRouteGuidanceUpdates");
+            }
+            uint32_t cur_gen = 0;
+            int refed = 0;
+            void *iap = acquire_iap_ref(&cur_gen, &refed);
+            if (!iap || !sym_StartRGD) {
+                shim_log("StartRGD skipped: iap=%p sym=%p", iap, (void *)sym_StartRGD);
+                release_iap_ref(iap, refed);
+                rgd_state = RGD_SCHED_IDLE;
+            } else if (rgd_state == RGD_SCHED_TRYING) {
+                uint16_t comp_id = g_rgd_comp_id;
+                int rc = sym_StartRGD(iap, 1, &comp_id);
+                shim_log("StartRGD#%d(iap=%p, comp=%u) -> %d", rgd_attempt + 1, iap, comp_id, rc);
+                release_iap_ref(iap, refed);
+                if (rc == 0) {
+                    rgd_gen = cur_gen;
+                    rgd_state = RGD_SCHED_WAIT_REFRESH;
+                    rgd_due_ms = shim_now_ms() + 2500ULL;
+                } else if (++rgd_attempt < 3) {
+                    rgd_due_ms = shim_now_ms() + 800ULL;
+                } else {
+                    rgd_state = RGD_SCHED_IDLE;
+                }
+            } else if (rgd_state == RGD_SCHED_WAIT_REFRESH) {
+                if (!g_got_52xx && !g_start_rgd_pending && cur_gen == rgd_gen) {
+                    uint16_t comp_id = g_rgd_comp_id;
+                    int rc = sym_StartRGD(iap, 1, &comp_id);
+                    shim_log("StartRGD-refresh(iap=%p, comp=%u) -> %d", iap, comp_id, rc);
+                }
+                release_iap_ref(iap, refed);
+                rgd_state = RGD_SCHED_IDLE;
+            } else {
+                release_iap_ref(iap, refed);
+                rgd_state = RGD_SCHED_IDLE;
+            }
+        }
+
         if (!did_work) {
             usleep(10 * 1000);
         }
@@ -213,6 +292,7 @@ static void *worker_main(void *arg) {
 
 static void ensure_init(void) {
     pthread_once(&g_init_once, resolve_syms);
+    if (!g_is_carplay) return;
     static volatile int thread_started = 0;
     if (__sync_bool_compare_and_swap(&thread_started, 0, 1)) {
         pthread_attr_t attr;
@@ -223,19 +303,10 @@ static void ensure_init(void) {
     }
 }
 
-static int is_carplay_process(void) {
-    char exe[256];
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (n <= 0) return 0;
-    exe[n] = '\0';
-    const char *base = strrchr(exe, '/');
-    base = base ? base + 1 : exe;
-    return strcmp(base, "CARPLAY") == 0;
-}
-
 __attribute__((constructor))
 static void carplay_shim_ctor(void) {
     if (!is_carplay_process()) return;
+    g_is_carplay = 1;
     const char *dbg = getenv("HUD_SHIM_LOG");
     if (dbg && dbg[0] == '1') g_debug_log = 1;
     shim_log("ctor: loaded pid=%d uid=%d euid=%d", (int)getpid(), (int)getuid(), (int)geteuid());
@@ -433,15 +504,64 @@ static void append_rgd_component(NmeArrayU8 *arr, uint16_t comp_id) {
     append_tlv(arr, IAP2_ID_RGD_COMPONENT, grp, (uint16_t)gpos);
 }
 
+static int extract_rgd_comp_id(const NmeArrayU8 *arr, uint16_t *out_comp_id) {
+    if (!arr || !arr->data || arr->len < 6 || !out_comp_id) return 0;
+    size_t pos = 6;
+    while (pos + 4 <= (size_t)arr->len) {
+        uint16_t tlen = iap2_be16(arr->data + pos);
+        uint16_t pid  = iap2_be16(arr->data + pos + 2);
+        if (tlen < 4 || pos + tlen > (size_t)arr->len) break;
+        if (pid == IAP2_ID_RGD_COMPONENT) {
+            size_t spos = pos + 4;
+            size_t send = pos + tlen;
+            while (spos + 4 <= send) {
+                uint16_t slen = iap2_be16(arr->data + spos);
+                uint16_t spid = iap2_be16(arr->data + spos + 2);
+                if (slen < 4 || spos + slen > send) break;
+                if (spid == IAP2_RGD_COMP_ID && slen == 6) {
+                    *out_comp_id = iap2_be16(arr->data + spos + 4);
+                    return 1;
+                }
+                spos += slen;
+            }
+        }
+        pos += tlen;
+    }
+    return 0;
+}
+
 /* ==================== LD_PRELOAD Hooked Exports ==================== */
 
 int CinemoCreateIAP(void **out_iap) {
     ensure_init();
     if (!orig_CinemoCreateIAP) return -1;
     int rc = orig_CinemoCreateIAP(out_iap);
-    if (rc == 0 && out_iap && *out_iap) {
-        g_iap_ptr = *out_iap;
-        shim_log("CinemoCreateIAP -> iap=%p", *out_iap);
+    if (g_is_carplay && rc == 0 && out_iap && *out_iap) {
+        void *new_iap = *out_iap;
+        void *old_iap = NULL;
+        int release_old = 0;
+        if (!sym_AddRef) {
+            sym_AddRef = (ICinemoIAP_AddRef_fn)dlsym(RTLD_DEFAULT, "ICinemoIAP_AddRef");
+        }
+        if (!sym_Release) {
+            sym_Release = (ICinemoIAP_Release_fn)dlsym(RTLD_DEFAULT, "ICinemoIAP_Release");
+        }
+        pthread_mutex_lock(&g_iap_mu);
+        old_iap = g_iap_ptr;
+        release_old = (old_iap != NULL && g_iap_refed);
+        if (sym_AddRef && sym_Release) {
+            sym_AddRef(new_iap);
+            g_iap_refed = 1;
+        } else {
+            g_iap_refed = 0;
+        }
+        g_iap_ptr = new_iap;
+        g_iap_gen++;
+        pthread_mutex_unlock(&g_iap_mu);
+        if (release_old && old_iap) {
+            sym_Release(old_iap);
+        }
+        shim_log("CinemoCreateIAP -> iap=%p gen=%u ref=%d", new_iap, g_iap_gen, (sym_AddRef && sym_Release) ? 1 : 0);
     }
     return rc;
 }
@@ -450,6 +570,7 @@ int _ZNK14NmeIAP2Message6EncodeER8NmeArrayIhE(const void *msg_this, NmeArrayU8 *
     ensure_init();
     if (!orig_Encode) return -1;
     int rc = orig_Encode(msg_this, out_arr);
+    if (!g_is_carplay) return rc;
     if (rc == 0 && out_arr && out_arr->data && out_arr->len >= 6 &&
         out_arr->data[0] == 0x40 && out_arr->data[1] == 0x40) {
         uint16_t msg_id = iap2_be16(out_arr->data + 4);
@@ -469,7 +590,12 @@ int _ZNK14NmeIAP2Message6EncodeER8NmeArrayIhE(const void *msg_this, NmeArrayU8 *
             };
             tlv_append_u16_ids(out_arr, IAP2_ID_MSGS_SENT_BY_ACC, sent_ids, 2);
             tlv_append_u16_ids(out_arr, IAP2_ID_MSGS_RECV_FROM_DEV, recv_ids, 3);
-            if (!had_rgd && msg_id == IAP2_MSG_IDENTIFICATION_INFO) {
+            if (had_rgd) {
+                uint16_t existing_cid = 0;
+                if (extract_rgd_comp_id(out_arr, &existing_cid)) {
+                    g_rgd_comp_id = existing_cid;
+                }
+            } else if (msg_id == IAP2_MSG_IDENTIFICATION_INFO) {
                 uint16_t comp_id = pick_unique_comp_id(out_arr);
                 g_rgd_comp_id = comp_id;
                 append_rgd_component(out_arr, comp_id);
@@ -488,7 +614,7 @@ int _ZNK14NmeIAP2Message6EncodeER8NmeArrayIhE(const void *msg_this, NmeArrayU8 *
 
 int _ZN14NmeIAP2Message6DecodeEPKhi(void *msg_this, const uint8_t *buf, int len) {
     ensure_init();
-    if (buf && len >= 6 && buf[0] == 0x40 && buf[1] == 0x40) {
+    if (g_is_carplay && buf && len >= 6 && buf[0] == 0x40 && buf[1] == 0x40) {
         uint16_t msg_id = iap2_be16(buf + 4);
         if (msg_id == IAP2_MSG_IDENTIFICATION_ACCEPTED) {
             g_got_52xx = 0;

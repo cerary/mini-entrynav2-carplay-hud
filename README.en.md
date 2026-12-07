@@ -151,12 +151,11 @@ A pure-C state machine generates maneuver and lane graphics from navigation data
 
 #### 3. [`src/hud_bridge.c`](src/hud_bridge.c) → `hud_bridge`
 - Connects to `/var/run/vmost_sockstream` via `vmostConnect(..., use_glib_mainloop=0)` (`poll()`-driven) and binds `/tmp/carplay_rgd.sock` (`chmod 0666` for UID `1081`), plus `/tmp/hud_log.sock` and `/tmp/hud_log_ingest.sock` (64 KB ring buffer) for live log streaming via `hud_probe --stream-logs`.
-- Opens an MHP session (`0xF1/0x05`, `func=0x0000`, `op=0x0C`) and creates `TopFrame` (`0x08`), `Distance`/`Unit`/`ComingStreet` (`0x03`), `1.GuidingIcon`/`2.GuidingIcon` (`0x04`), and `1.LaneGuidance`/`2.LaneGuidance` (`0x04`) on `0x82/0x00`.
+- Opens an MHP session (`0xF1/0x05`, `func=0x0000`, `op=0x0C`), creates and binds via factory `0x022B` format `TopFrame` (`0x08`), `Distance`/`Unit`/`ComingStreet` (`0x01`), `1.GuidingIcon`/`2.GuidingIcon` (`0x04`), and `1.LaneGuidance`/`2.LaneGuidance` (`0x04`) on `0x82/0x00`, using factory `apnnavc` `op=0x08` (`START_RESULT`) for draw and visibility commands (`0x0204`/`0x020E`/`0x0219`/`0x021B`/`0x021C`/`0x021D`/`0x021E`/`0x0220`).
 - **Split-Hash Diff Rendering**: Splits `icon_hash` and `lane_hash` from `content_hash` so routine distance countdown ticks update only `Distance`/`Unit` text without re-uploading or flickering the `1.GuidingIcon` vector canvas.
-- **Long-Route Keepalive & OEM Yield Recovery**:
-  - Re-asserts full frame visibility every **12 seconds** when idle/unchanged so `HUDTerminal` cannot silently time out;
-  - Monitors external `CREATE_INSTANCE (0x0200)`, `SET_VISIBILITY Status (0x0204)`, and 1 Hz `0x0205` (`IsVisible`) polling: yields while OEM overlays are active, and if `0x0205` is unanswered by the head unit, clears `oem_preempted` after the 15s `[HUD_PROBE]` gentle restore so startup `CREATE` bursts do not lock normal navigation into 15s updates.
-  - A HUD `Error` or `ErrorAck` releases the session and pauses retries for five seconds to give factory navigation room.
+- **Event-Driven Rendering & Exact OEM Preemption**:
+  - Pairs with `apnl6-hud-shim.so` over `/tmp/hud_oem_obs.sock` to observe factory `apnl6` top-level `TopFrame`/`TopFrame2` (speed-camera alerts)/`TopFrame3` visibility and release events, yielding immediately and restoring a full frame once OEM clears (and running standalone on cars without factory navigation);
+  - Zero idle keepalive traffic or polling; a post-open HUD `Error` or `ErrorAck` releases the session and pauses retries for five seconds to give factory navigation room.
   - `--test-lanes` displays a test frame for eight seconds, then releases the session. In normal guidance mode, `[RGD]` logs state changes and packet counts without street names.
 
 #### 4. [`src/hud_probe.c`](src/hud_probe.c) & [`src/rgd_listen.c`](src/rgd_listen.c)

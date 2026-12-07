@@ -197,7 +197,7 @@ static int send_hud_set_vis(uint16_t dev, uint16_t inst_id, uint8_t vis) {
     put_be16(buf, inst_id);
     buf[2] = vis;
     return send_msg_type(dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_SET_VISIBILITY,
-                         VMOST_OP_START_RES_ACK, 2, buf, sizeof(buf));
+                         VMOST_OP_START_RESULT, 2, buf, sizeof(buf));
 }
 
 static int send_hud_release(uint16_t dev, uint16_t inst_id) {
@@ -245,7 +245,7 @@ static int send_hud_polygon(uint16_t dev, uint16_t inst_id, uint8_t poly_mode,
         put_be16(buf + 6 + i * 4 + 2, xy_pairs[i * 2 + 1]);
     }
     return send_msg_type(dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_IMAGE_ADD_POLYGON,
-                         VMOST_OP_START_RES_ACK, 2, buf, (uint16_t)(6 + num_pts * 4));
+                         VMOST_OP_START_RESULT, 2, buf, (uint16_t)(6 + num_pts * 4));
 }
 
 /* Matches EntryNav2 factory apnl6 MostPackOpenConnectionEventMsg:
@@ -533,7 +533,7 @@ int main(int argc, char **argv) {
         pump_events(fd, 250);
 
         send_mhp_open(draw_dev);
-        pump_until(fd, 1200, mhp_is_ready);
+        pump_until(fd, 300, mhp_is_ready);
         printf("MHP ready=%d\n", g_mhp_ready);
 
         for (int attempt = 0; attempt < 2 && !all_test_created(); attempt++) {
@@ -541,7 +541,7 @@ int main(int argc, char **argv) {
                 printf("Retrying missing CREATE_INSTANCE handles (attempt=%d)...\n", attempt + 1);
                 g_mhp_ready = 0;
                 send_mhp_open(draw_dev);
-                pump_until(fd, 800, mhp_is_ready);
+                pump_until(fd, 300, mhp_is_ready);
             }
             if (!g_created_seen[1]) send_hud_create(draw_dev, 1, HUD_TYPE_FRAME, 0x00, "TopFrame");
             if (!g_created_seen[2]) send_hud_create(draw_dev, 2, HUD_TYPE_TEXTAREA, 0x00, "Distance");
@@ -570,8 +570,8 @@ int main(int argc, char **argv) {
             send_hud_add_item(draw_dev, frame_id, icon_id,   0x00, HUD_FRAME_ROLE_IMAGE);
 
             send_hud_u16(draw_dev, HUD_FUNC_IMAGE_GET_SIZE, VMOST_OP_START_RES_ACK, icon_id);
-            send_hud_u16(draw_dev, HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS, VMOST_OP_START_RES_ACK, icon_id);
-            send_hud_u16_u8(draw_dev, HUD_FUNC_IMAGE_SET_LINE_WIDTH, VMOST_OP_START_RES_ACK, icon_id, 2);
+            send_hud_u16(draw_dev, HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS, VMOST_OP_START_RESULT, icon_id);
+            send_hud_u16_u8(draw_dev, HUD_FUNC_IMAGE_SET_LINE_WIDTH, VMOST_OP_START_RESULT, icon_id, 2);
             send_hud_u16_u8(draw_dev, HUD_FUNC_IMAGE_SET_LINE_COLOR, VMOST_OP_SET, icon_id, 4);
             send_hud_u16_u8(draw_dev, HUD_FUNC_IMAGE_SET_FILL_MODE, VMOST_OP_START_RESULT, icon_id, 3);
             send_hud_u16_u8(draw_dev, HUD_FUNC_IMAGE_SET_FILL_COLOR, VMOST_OP_START_RESULT, icon_id, 4);

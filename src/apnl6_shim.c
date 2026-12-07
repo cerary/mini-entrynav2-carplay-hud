@@ -2,12 +2,12 @@
  * apnl6_shim.c - Read-only LD_PRELOAD observer for EntryNav2 Asia nav (apnl6).
  *
  * Passes every vmostConnect() and vmostMostMsgSend() call through untouched.
- * Learns apnl6's top-level HUD Frame InstanceIDs (CCreateInstance type == 0x01:
- * TopFrame, TopFrame2 speed-camera alerts, TopFrame3 junction views) from
- * outgoing 0x0200 + incoming 0x0200 ResultAck, and emits a tiny non-blocking
- * Unix datagram to /tmp/hud_oem_obs.sock ONLY for those top-level Frames
- * (ignoring child TextArea/Image widgets whose visibility stays 1 when their
- * parent TopFrame hides).
+ * Learns apnl6's top-level HUD Frame InstanceIDs (CCreateInstance type == 0x08
+ * HUD_TYPE_FRAME: TopFrame, TopFrame2 speed-camera alerts, TopFrame3 junction
+ * views; plus CGetInstance 0x0201 for TopFrame*) from outgoing 0x0200/0x0201 +
+ * incoming ResultAck, and emits a tiny non-blocking Unix datagram to
+ * /tmp/hud_oem_obs.sock ONLY for those top-level Frames (ignoring child
+ * TextArea/Image widgets whose visibility stays 1 when their parent TopFrame hides).
  *
  * No files are opened or written on the head unit. No threads are spawned.
  */
@@ -33,7 +33,7 @@ typedef int (*vmost_send_fn)(VMost_Msg_t *msg);
 typedef int (*vmost_connect_fn)(VMost_MsgReceivedCb msg_cb, void *user_data, uint8_t use_glib_mainloop);
 
 static volatile int g_is_apnl6 = 0;
-static volatile int g_init_done = 0;
+static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 static vmost_send_fn g_real_send = NULL;
 static vmost_connect_fn g_real_connect = NULL;
 static VMost_MsgReceivedCb g_real_msg_cb = NULL;
@@ -41,7 +41,6 @@ static void *g_real_user_data = NULL;
 static int g_obs_fd = -1;
 static struct sockaddr_un g_obs_addr;
 static struct sockaddr_un g_log_addr;
-static volatile int g_banner_sent = 0;
 
 static pthread_mutex_t g_track_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint16_t g_frame_handles[MAX_TRACKED_FRAMES];
@@ -72,17 +71,37 @@ static void track_add_handle(uint16_t handle) {
             return;
         }
     }
-    if (g_frame_handle_count < MAX_TRACKED_FRAMES) {
-        g_frame_handles[g_frame_handle_count++] = handle;
+    if (g_frame_handle_count >= MAX_TRACKED_FRAMES) {
+        memmove(&g_frame_handles[0], &g_frame_handles[1],
+                (size_t)(MAX_TRACKED_FRAMES - 1) * sizeof(g_frame_handles[0]));
+        g_frame_handle_count = MAX_TRACKED_FRAMES - 1;
+    }
+    g_frame_handles[g_frame_handle_count++] = handle;
+    pthread_mutex_unlock(&g_track_mu);
+}
+
+static void track_remove_handle(uint16_t handle) {
+    pthread_mutex_lock(&g_track_mu);
+    for (int i = 0; i < g_frame_handle_count; i++) {
+        if (g_frame_handles[i] == handle) {
+            g_frame_handles[i] = g_frame_handles[g_frame_handle_count - 1];
+            g_frame_handle_count--;
+            break;
+        }
     }
     pthread_mutex_unlock(&g_track_mu);
 }
 
-static int track_has_handle(uint16_t handle) {
+static int track_consume_handle(uint16_t handle) {
     int found = 0;
     pthread_mutex_lock(&g_track_mu);
     for (int i = 0; i < g_frame_handle_count; i++) {
-        if (g_frame_handles[i] == handle) { found = 1; break; }
+        if (g_frame_handles[i] == handle) {
+            g_frame_handles[i] = g_frame_handles[g_frame_handle_count - 1];
+            g_frame_handle_count--;
+            found = 1;
+            break;
+        }
     }
     pthread_mutex_unlock(&g_track_mu);
     return found;
@@ -97,9 +116,12 @@ static void track_add_inst(uint16_t inst) {
             return;
         }
     }
-    if (g_frame_inst_count < MAX_TRACKED_FRAMES) {
-        g_frame_insts[g_frame_inst_count++] = inst;
+    if (g_frame_inst_count >= MAX_TRACKED_FRAMES) {
+        memmove(&g_frame_insts[0], &g_frame_insts[1],
+                (size_t)(MAX_TRACKED_FRAMES - 1) * sizeof(g_frame_insts[0]));
+        g_frame_inst_count = MAX_TRACKED_FRAMES - 1;
     }
+    g_frame_insts[g_frame_inst_count++] = inst;
     pthread_mutex_unlock(&g_track_mu);
 }
 
@@ -125,27 +147,36 @@ static int track_is_frame_inst(uint16_t inst) {
     return found;
 }
 
-__attribute__((constructor))
-static void apnl6_shim_ctor(void) {
+static int most_str_starts_with_topframe(const uint8_t *p, uint16_t len) {
+    /* MOSTString: [0x01][ASCII...] or [0x00][UTF-16BE...] */
+    static const char prefix[8] = { 'T', 'o', 'p', 'F', 'r', 'a', 'm', 'e' };
+    if (!p || len < 9) return 0;
+    if (p[0] == 0x01) {
+        return memcmp(p + 1, prefix, 8) == 0;
+    }
+    if (p[0] == 0x00 && len >= 17) {
+        for (int i = 0; i < 8; i++) {
+            if (p[1 + i * 2] != 0x00 || p[2 + i * 2] != (uint8_t)prefix[i]) return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int is_apnl6_process(void) {
     char exe[256];
     ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (n <= 0) return;
+    if (n <= 0) return 0;
     exe[n] = '\0';
     const char *slash = strrchr(exe, '/');
     const char *base = slash ? (slash + 1) : exe;
-    if (strcmp(base, "apnl6") == 0) {
-        g_is_apnl6 = 1;
-    }
+    return strcmp(base, "apnl6") == 0;
 }
 
-static void ensure_init(void) {
-    if (g_init_done) return;
-    if (!g_real_send) {
-        g_real_send = (vmost_send_fn)dlsym(RTLD_NEXT, "vmostMostMsgSend");
-    }
-    if (!g_real_connect) {
-        g_real_connect = (vmost_connect_fn)dlsym(RTLD_NEXT, "vmostConnect");
-    }
+static void do_init(void) {
+    g_is_apnl6 = is_apnl6_process();
+    g_real_send = (vmost_send_fn)dlsym(RTLD_NEXT, "vmostMostMsgSend");
+    g_real_connect = (vmost_connect_fn)dlsym(RTLD_NEXT, "vmostConnect");
     if (g_is_apnl6 && g_obs_fd < 0) {
         int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (fd >= 0) {
@@ -158,30 +189,35 @@ static void ensure_init(void) {
             strncpy(g_log_addr.sun_path, HUD_LOG_INGEST_SOCK_PATH, sizeof(g_log_addr.sun_path) - 1);
 
             g_obs_fd = fd;
+            char msg[128];
+            int m = snprintf(msg, sizeof(msg), "[APNL6_SHIM] armed pid=%ld", (long)getpid());
+            if (m > 0) send_dgram(&g_log_addr, msg, (size_t)m);
         }
     }
-    g_init_done = 1;
-    if (g_is_apnl6 && !g_banner_sent && g_obs_fd >= 0) {
-        g_banner_sent = 1;
-        char msg[128];
-        int m = snprintf(msg, sizeof(msg), "[APNL6_SHIM] armed pid=%ld", (long)getpid());
-        if (m > 0) send_dgram(&g_log_addr, msg, (size_t)m);
-    }
+}
+
+static void ensure_init(void) {
+    pthread_once(&g_init_once, do_init);
+}
+
+__attribute__((constructor))
+static void apnl6_shim_ctor(void) {
+    ensure_init();
 }
 
 static void shim_msg_cb(const VMost_Msg_t *msg, void *user_data) {
     if (g_is_apnl6 && msg && msg->fblock_id == HUD_FBLOCK_ID && msg->inst_id == HUD_INST_ID &&
-        msg->func_id == HUD_FUNC_CREATE_INSTANCE &&
+        (msg->func_id == HUD_FUNC_CREATE_INSTANCE || msg->func_id == HUD_FUNC_GET_INSTANCE) &&
         (msg->op_type == 0x0Du || msg->op_type == 0x0Cu) &&
         msg->data && msg->data_len >= 4) {
         uint16_t handle = rd_be16(msg->data);
         uint16_t inst_id = rd_be16(msg->data + 2);
-        if (track_has_handle(handle) && inst_id != 0) {
+        if (track_consume_handle(handle) && inst_id != 0) {
             track_add_inst(inst_id);
             char line[128];
             int n = snprintf(line, sizeof(line),
-                             "[APNL6_SHIM] learned OEM Frame handle=%u -> inst=0x%04x",
-                             (unsigned)handle, (unsigned)inst_id);
+                             "[APNL6_SHIM] learned OEM Frame func=0x%04x handle=%u -> inst=0x%04x",
+                             (unsigned)msg->func_id, (unsigned)handle, (unsigned)inst_id);
             if (n > 0) shim_log_line(line);
         }
     }
@@ -218,6 +254,15 @@ int vmostMostMsgSend(VMost_Msg_t *msg) {
             uint8_t obj_type = msg->data[2];
             if (obj_type == HUD_TYPE_FRAME) {
                 track_add_handle(handle);
+            } else {
+                track_remove_handle(handle);
+            }
+        } else if (msg->func_id == HUD_FUNC_GET_INSTANCE && msg->data_len >= 11) {
+            uint16_t handle = rd_be16(msg->data);
+            if (most_str_starts_with_topframe(msg->data + 2, (uint16_t)(msg->data_len - 2))) {
+                track_add_handle(handle);
+            } else {
+                track_remove_handle(handle);
             }
         } else if (msg->func_id == HUD_FUNC_SET_VISIBILITY && msg->data_len >= 3) {
             uint16_t obj_inst = rd_be16(msg->data);

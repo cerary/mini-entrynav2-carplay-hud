@@ -151,13 +151,12 @@ hud-port/
 
 #### 3. [`src/hud_bridge.c`](src/hud_bridge.c) → `hud_bridge`
 - 连接 `/var/run/vmost_sockstream`（`vmostConnect(..., use_glib_mainloop=0)`，纯 `poll()` 事件驱动）并创建 `/tmp/carplay_rgd.sock`（`chmod 0666` 确保 UID 1081 可写），同时提供 `/tmp/hud_log.sock` 与 `/tmp/hud_log_ingest.sock`（64 KB 内存环形缓冲）供 `hud_probe --stream-logs` 实时回传桥接与 Shim 日志。
-- 向 `0xF1/0x05`（`func=0x0000`, `op=0x0C`）打开 MHP 通道，向 `0x82/0x00` 创建：
-  - `TopFrame` (`0x08`)、`Distance`/`Unit`/`ComingStreet` (`0x03`)、`1.GuidingIcon`/`2.GuidingIcon` (`0x04`)、`1.LaneGuidance`/`2.LaneGuidance` (`0x04`)。
+- 向 `0xF1/0x05`（`func=0x0000`, `op=0x0C`）打开 MHP 通道，向 `0x82/0x00` 创建并按原厂 `0x022B` 格式挂载：
+  - `TopFrame` (`0x08`)、`Distance`/`Unit`/`ComingStreet` (`0x01`)、`1.GuidingIcon`/`2.GuidingIcon` (`0x04`)、`1.LaneGuidance`/`2.LaneGuidance` (`0x04`)；绘图与显隐命令（`0x0204`/`0x020E`/`0x0219`/`0x021B`/`0x021C`/`0x021D`/`0x021E`/`0x0220`）统一对齐原厂 `apnnavc` 的 `op=0x08` (`START_RESULT`)。
 - **分级哈希差异渲染**：将 `icon_hash`、`lane_hash` 与整体 `content_hash` 拆分；日常每秒距离倒计时仅刷新 `Distance`/`Unit` 文本，不重复擦写/双缓冲切换图形画布，消除闪烁并降低 MOST 总线负载。
-- **长途保活与原厂让权恢复**：
-  - 静止画面每 **12 秒** 自动执行一次完整刷新保活，防止 `HUDTerminal` 长时无报文后隐藏；
-  - 监听外部 `CREATE_INSTANCE (0x0200)`、`SET_VISIBILITY Status (0x0204)` 与每秒 `0x0205` (`IsVisible`) 轮询状态：若确认被原厂界面抢占则暂停覆盖让权；若车机对 `0x0205` 静默无回复，则在 15 秒温和恢复（`[HUD_PROBE]`）后自动清除让权锁，避免开机初始化报文将正常导航锁死在 15 秒一刷。
-  - 收到 HUD 的 `Error` 或 `ErrorAck` 时，释放当前会话并暂停 5 秒，给原厂导航让位。
+- **纯事件驱动与原厂预警精准避让**：
+  - 配合 `apnl6-hud-shim.so` 被动旁听原厂 `apnl6` 的顶层 `TopFrame`/`TopFrame2`（测速拍照预警）/`TopFrame3` 显隐与释放事件，通过 `/tmp/hud_oem_obs.sock` 毫秒级让屏并自动整帧恢复；无原厂导航车型亦可在无 `apnl6` 时独立运行；
+  - 静止画面零冗余发包、零轮询；收到 HUD `Error`/`ErrorAck` 时释放当前会话并暂停 5 秒给原厂界面让位（开启会话期间的可选控件错误不误触发重连）。
   - `--test-lanes` 显示 8 秒测试画面后释放会话；`[RGD]` 在普通导航模式记录状态与报文计数，不记录路名。
 
 #### 4. [`src/hud_probe.c`](src/hud_probe.c) 与 [`src/rgd_listen.c`](src/rgd_listen.c)

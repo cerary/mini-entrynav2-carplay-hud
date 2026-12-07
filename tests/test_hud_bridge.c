@@ -359,6 +359,68 @@ int main(void) {
     static const uint8_t expected_add_icon[7] = { 0x00, 0x01, 0x00, 0x05, 0x00, 0x00, 0x04 };
     assert(memcmp(g_bus.last_data, expected_add_icon, 7) == 0);
 
+    /* Case 8: Draw & visibility commands use factory apnnavc op_type=0x08 (VMOST_OP_START_RESULT) */
+    assert(send_hud_set_vis(0x0101, 0x0001, 1) == 0);
+    assert(g_bus.last_func_id == HUD_FUNC_SET_VISIBILITY && g_bus.last_op_type == VMOST_OP_START_RESULT);
+    assert(send_hud_switch_vis(0x0101, 0x0005, 0x0006) == 0);
+    assert(g_bus.last_func_id == HUD_FUNC_SWITCH_VISIBILITY && g_bus.last_op_type == VMOST_OP_START_RESULT);
+    HudPolygonCmd poly = f1.icon_polys[0];
+    assert(send_hud_polygon(0x0101, 0x0005, &poly) == 0);
+    assert(g_bus.last_func_id == HUD_FUNC_IMAGE_ADD_POLYGON && g_bus.last_op_type == VMOST_OP_START_RESULT);
+    HudPolygonCmd circ;
+    memset(&circ, 0, sizeof(circ));
+    circ.kind = HUD_CMD_CIRCLE;
+    circ.circle_type = HUD_CIRCLE_ARC;
+    circ.cx = 60; circ.cy = 34; circ.radius = 15;
+    circ.start_01deg = 0; circ.end_01deg = 1800;
+    assert(send_hud_circle(0x0101, 0x0005, &circ) == 0);
+    assert(g_bus.last_func_id == HUD_FUNC_IMAGE_ADD_CIRCLE && g_bus.last_op_type == VMOST_OP_START_RESULT);
+    draw_poly_list(0x0101, 0x0005, &poly, 1);
+    assert(g_bus.last_func_id == HUD_FUNC_IMAGE_ADD_POLYGON && g_bus.last_op_type == VMOST_OP_START_RESULT);
+
+    /* Case 9: Optional-widget 0x0F Error during g_hud_opening must NOT latch g_hud_error_seen */
+    setup_open_session(100000);
+    g_hud_opening = 1;
+    g_hud_error_seen = 0;
+    g_hud_err_streak = 0;
+    uint8_t err_pay[2] = { 0x41, 0x01 };
+    VMost_Msg_t err_msg;
+    memset(&err_msg, 0, sizeof(err_msg));
+    err_msg.dev_addr = 0x0101;
+    err_msg.fblock_id = HUD_FBLOCK_ID;
+    err_msg.inst_id = HUD_INST_ID;
+    err_msg.func_id = HUD_FUNC_CREATE_INSTANCE;
+    err_msg.op_type = VMOST_OP_ERROR;
+    err_msg.data_len = sizeof(err_pay);
+    err_msg.data = err_pay;
+    on_most_msg(&err_msg, NULL);
+    assert(g_hud_error_seen == 0);
+    /* Once open completes, fatal error DOES latch g_hud_error_seen */
+    g_hud_opening = 0;
+    on_most_msg(&err_msg, NULL);
+    assert(g_hud_error_seen == 1);
+    g_hud_error_seen = 0;
+    g_hud_err_streak = 0;
+
+    /* Case 10: 0x020E SWITCH_VIS handles 0 -> OEM (yield) and OEM -> 0 (clear + restore) */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(110000);
+    ev.kind = HUD_OEM_EV_SWITCH_VIS;
+    ev.func_id = HUD_FUNC_SWITCH_VISIBILITY;
+    ev.obj_inst = 0;
+    ev.extra_inst = 0x0060;
+    hud_oem_handle_event(-1, &ev);
+    assert(hud_oem_is_active() == 1);
+    assert(g_bus.set_vis_mutations == 1);
+    assert(g_hud.need_full_restore == 1);
+    g_hud.need_full_restore = 0;
+    ev.obj_inst = 0x0060;
+    ev.extra_inst = 0;
+    hud_oem_handle_event(-1, &ev);
+    assert(hud_oem_is_active() == 0);
+    assert(g_hud.need_full_restore == 1);
+
     printf("test_hud_bridge: ALL TESTS PASSED\n");
     return 0;
 }
