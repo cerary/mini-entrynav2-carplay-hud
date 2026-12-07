@@ -350,7 +350,8 @@ static void on_most_msg(const VMost_Msg_t *msg, void *user_data) {
     if (!msg) return;
 
     if (msg->fblock_id == 0xF1 && msg->inst_id == 0x06 &&
-        (msg->func_id == 0x0001 || msg->func_id == 0x0005) &&
+        (msg->func_id == 0x0000 || msg->func_id == 0x0001 ||
+         msg->func_id == 0x0004 || msg->func_id == 0x0005) &&
         msg->op_type == VMOST_OP_STATUS && msg->data_len >= 8) {
         g_mhp_ready = 1;
         return;
@@ -513,14 +514,18 @@ static void pump_until(int vmost_fd, int duration_ms, int (*pred)(void)) {
     }
 }
 
-static int send_mhp_conn(uint16_t hud_dev, int open) {
+/* Matches EntryNav2 factory apnl6 MostPackOpenConnectionEventMsg:
+ * dev=0x0100, fb=0xF1, inst=0x05 (EVENT_GROUP_ID_MOST_PACKETIZER_RECV),
+ * func=0x0000 (EVENT_ID_MostPackOpenConnectionReq), op=0x0C (STATUS).
+ */
+static int send_mhp_open(uint16_t hud_dev) {
     uint8_t buf[7];
     put_be16(buf, hud_dev);
     buf[2] = HUD_FBLOCK_ID;
     buf[3] = HUD_INST_ID;
     put_be16(buf + 4, HUD_FUNC_TERMINAL_INTERFACE);
     buf[6] = 0x00;
-    return send_msg_type(0x0100, 0xF1, 0x05, 0x000C, open ? VMOST_OP_SET : VMOST_OP_GET,
+    return send_msg_type(0x0100, 0xF1, 0x05, 0x0000, VMOST_OP_STATUS,
                          0, buf, sizeof(buf));
 }
 
@@ -711,8 +716,6 @@ static void hud_session_close(int vmost_fd) {
             vmostMostPacketizerFlush(dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_TERMINAL_INTERFACE, 0);
             if (vmost_fd >= 0) pump_until(vmost_fd, 400, NULL);
         }
-        send_mhp_conn(dev, 0);
-        if (vmost_fd >= 0) pump_until(vmost_fd, 200, NULL);
     }
 
     if (g_hud.shadows_reg) {
@@ -747,15 +750,15 @@ static int hud_session_open(int vmost_fd, uint16_t dev_override) {
     bridge_log("Opening HUD session dev=0x%04x shadows=(%d,%d,%d)",
                (unsigned)dev, s1, s2, s3);
 
-    send_mhp_conn(dev, 1);
-    pump_until(vmost_fd, 300, mhp_is_ready);
+    send_mhp_open(dev);
+    pump_until(vmost_fd, 1200, mhp_is_ready);
     bridge_log("MHP ready=%d", (int)g_mhp_ready);
 
     for (int attempt = 0; attempt < 2 && !all_all_created(); attempt++) {
         if (attempt > 0) {
             bridge_log("Retrying missing HUD CREATE_INSTANCE handles (attempt=%d)...", attempt + 1);
             g_mhp_ready = 0;
-            send_mhp_conn(dev, 1);
+            send_mhp_open(dev);
             pump_until(vmost_fd, 800, mhp_is_ready);
         }
         if (!g_created_seen[H_FRAME])  send_hud_create(dev, H_FRAME,  HUD_TYPE_FRAME,    0x00, "TopFrame");

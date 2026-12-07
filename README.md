@@ -151,7 +151,7 @@ hud-port/
 
 #### 3. [`src/hud_bridge.c`](src/hud_bridge.c) → `hud_bridge`
 - 连接 `/var/run/vmost_sockstream`（`vmostConnect(..., use_glib_mainloop=0)`，纯 `poll()` 事件驱动）并创建 `/tmp/carplay_rgd.sock`（`chmod 0666` 确保 UID 1081 可写），同时提供 `/tmp/hud_log.sock` 与 `/tmp/hud_log_ingest.sock`（64 KB 内存环形缓冲）供 `hud_probe --stream-logs` 实时回传桥接与 Shim 日志。
-- 向 `0xF1/0x05/0x000C` 打开 MHP 通道，向 `0x82/0x00` 创建：
+- 向 `0xF1/0x05`（`func=0x0000`, `op=0x0C`）打开 MHP 通道，向 `0x82/0x00` 创建：
   - `TopFrame` (`0x08`)、`Distance`/`Unit`/`ComingStreet` (`0x03`)、`1.GuidingIcon`/`2.GuidingIcon` (`0x04`)、`1.LaneGuidance`/`2.LaneGuidance` (`0x04`)。
 - **分级哈希差异渲染**：将 `icon_hash`、`lane_hash` 与整体 `content_hash` 拆分；日常每秒距离倒计时仅刷新 `Distance`/`Unit` 文本，不重复擦写/双缓冲切换图形画布，消除闪烁并降低 MOST 总线负载。
 - **长途保活与原厂让权恢复**：

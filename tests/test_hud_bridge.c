@@ -18,6 +18,14 @@ typedef struct {
     uint32_t circle_mutations;
     uint32_t remove_all_mutations;
     uint16_t last_text_inst;
+    uint16_t last_dev_addr;
+    uint8_t  last_fblock_id;
+    uint8_t  last_inst_id;
+    uint16_t last_func_id;
+    uint32_t last_op_type;
+    uint16_t last_data_len;
+    uint32_t last_msg_type;
+    uint8_t  last_data[16];
 } MockBusStats;
 
 static MockBusStats g_bus;
@@ -50,6 +58,18 @@ int LogSetDLTApplicationID(const char *app_id, const char *desc) { (void)app_id;
 int vmostMostMsgSend(VMost_Msg_t *msg) {
     if (!msg) return -1;
     g_bus.total_msgs++;
+    g_bus.last_dev_addr = msg->dev_addr;
+    g_bus.last_fblock_id = msg->fblock_id;
+    g_bus.last_inst_id = msg->inst_id;
+    g_bus.last_func_id = msg->func_id;
+    g_bus.last_op_type = msg->op_type;
+    g_bus.last_data_len = msg->data_len;
+    g_bus.last_msg_type = msg->reserved_14;
+    memset(g_bus.last_data, 0, sizeof(g_bus.last_data));
+    if (msg->data && msg->data_len > 0) {
+        size_t n = msg->data_len > sizeof(g_bus.last_data) ? sizeof(g_bus.last_data) : msg->data_len;
+        memcpy(g_bus.last_data, msg->data, n);
+    }
     if (msg->fblock_id == HUD_FBLOCK_ID) {
         if (msg->func_id == HUD_FUNC_SET_VISIBILITY) {
             g_bus.set_vis_mutations++;
@@ -281,6 +301,39 @@ int main(void) {
     on_most_msg(&fkt_reply, NULL);
     assert(discover_hud_dev(-1) == 0x0104);
     assert(g_hud_error_seen == 0);
+
+    /* Case 6: MHP open uses factory apnl6 wire format (0x0100, 0xF1/0x05, func=0x0000, op=0x0C) */
+    assert(send_mhp_open(0x0101) == 0);
+    assert(g_bus.last_dev_addr == 0x0100);
+    assert(g_bus.last_fblock_id == 0xF1);
+    assert(g_bus.last_inst_id == 0x05);
+    assert(g_bus.last_func_id == 0x0000);
+    assert(g_bus.last_op_type == VMOST_OP_STATUS);
+    assert(g_bus.last_msg_type == 0);
+    assert(g_bus.last_data_len == 7);
+    static const uint8_t expected_mhp[7] = { 0x01, 0x01, 0x82, 0x00, 0x03, 0x00, 0x00 };
+    assert(memcmp(g_bus.last_data, expected_mhp, 7) == 0);
+
+    /* Verify 0xF1/0x06 ConnectResultSts (func=0x0000) and TxConActiveSts (func=0x0004) set g_mhp_ready */
+    uint8_t mhp_sts[8] = { 0x00, 0x01, 0x01, 0x82, 0x00, 0x03, 0x00, 0x00 };
+    VMost_Msg_t mhp_rx;
+    memset(&mhp_rx, 0, sizeof(mhp_rx));
+    mhp_rx.dev_addr = 0x0100;
+    mhp_rx.fblock_id = 0xF1;
+    mhp_rx.inst_id = 0x06;
+    mhp_rx.op_type = VMOST_OP_STATUS;
+    mhp_rx.data_len = sizeof(mhp_sts);
+    mhp_rx.data = mhp_sts;
+
+    g_mhp_ready = 0;
+    mhp_rx.func_id = 0x0000;
+    on_most_msg(&mhp_rx, NULL);
+    assert(g_mhp_ready == 1);
+
+    g_mhp_ready = 0;
+    mhp_rx.func_id = 0x0004;
+    on_most_msg(&mhp_rx, NULL);
+    assert(g_mhp_ready == 1);
 
     printf("test_hud_bridge: ALL TESTS PASSED\n");
     return 0;

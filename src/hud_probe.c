@@ -78,8 +78,9 @@ static void on_most_msg(const VMost_Msg_t *msg, void *user_data) {
         if (msg->data_len > 64) printf(" ...");
         printf("\n");
         if (msg->fblock_id == 0xF1 && msg->inst_id == 0x06 &&
-            (msg->func_id == 0x0001 || msg->func_id == 0x0005) &&
-            msg->op_type == 0x0C) {
+            (msg->func_id == 0x0000 || msg->func_id == 0x0001 ||
+             msg->func_id == 0x0004 || msg->func_id == 0x0005) &&
+            msg->op_type == VMOST_OP_STATUS) {
             g_mhp_ready = 1;
         }
         if (msg->fblock_id == HUD_FBLOCK_ID && msg->func_id == HUD_FUNC_CREATE_INSTANCE &&
@@ -244,14 +245,18 @@ static int send_hud_polygon(uint16_t dev, uint16_t inst_id, uint8_t poly_mode,
                          VMOST_OP_START_RES_ACK, 2, buf, (uint16_t)(6 + num_pts * 4));
 }
 
-static int send_mhp_conn(uint16_t hud_dev, int open) {
+/* Matches EntryNav2 factory apnl6 MostPackOpenConnectionEventMsg:
+ * dev=0x0100, fb=0xF1, inst=0x05 (EVENT_GROUP_ID_MOST_PACKETIZER_RECV),
+ * func=0x0000 (EVENT_ID_MostPackOpenConnectionReq), op=0x0C (STATUS).
+ */
+static int send_mhp_open(uint16_t hud_dev) {
     uint8_t buf[7];
     put_be16(buf, hud_dev);
     buf[2] = HUD_FBLOCK_ID;
     buf[3] = HUD_INST_ID;
     put_be16(buf + 4, HUD_FUNC_TERMINAL_INTERFACE);
     buf[6] = 0x00;
-    return send_msg_type(0x0100, 0xF1, 0x05, 0x000C, open ? VMOST_OP_SET : VMOST_OP_GET,
+    return send_msg_type(0x0100, 0xF1, 0x05, 0x0000, VMOST_OP_STATUS,
                          0, buf, sizeof(buf));
 }
 
@@ -520,7 +525,7 @@ int main(int argc, char **argv) {
         if (draw_dev == 0) draw_dev = find_hud_dev(fd);
         printf("\n=== TEST DRAW on dev=0x%04x (0x82/0x00) ===\n", draw_dev);
 
-        send_mhp_conn(draw_dev, 1);
+        send_mhp_open(draw_dev);
         pump_until(fd, 1200, mhp_is_ready);
         printf("MHP ready=%d\n", g_mhp_ready);
 
@@ -528,7 +533,7 @@ int main(int argc, char **argv) {
             if (attempt > 0) {
                 printf("Retrying missing CREATE_INSTANCE handles (attempt=%d)...\n", attempt + 1);
                 g_mhp_ready = 0;
-                send_mhp_conn(draw_dev, 1);
+                send_mhp_open(draw_dev);
                 pump_until(fd, 800, mhp_is_ready);
             }
             if (!g_created_seen[1]) send_hud_create(draw_dev, 1, HUD_TYPE_FRAME, 0x00, "TopFrame");
@@ -615,8 +620,6 @@ int main(int argc, char **argv) {
             }
         }
 
-        send_mhp_conn(draw_dev, 0);
-        pump_events(fd, 200);
         vmostFblockShadowDeregister(HUD_FBLOCK_ID, HUD_INST_ID);
         vmostFblockShadowDeregister(0xF1, 0x06);
         vmostFblockShadowDeregister(0xF1, 0x00);

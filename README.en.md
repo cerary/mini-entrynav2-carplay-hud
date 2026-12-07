@@ -151,7 +151,7 @@ A pure-C state machine generates maneuver and lane graphics from navigation data
 
 #### 3. [`src/hud_bridge.c`](src/hud_bridge.c) → `hud_bridge`
 - Connects to `/var/run/vmost_sockstream` via `vmostConnect(..., use_glib_mainloop=0)` (`poll()`-driven) and binds `/tmp/carplay_rgd.sock` (`chmod 0666` for UID `1081`), plus `/tmp/hud_log.sock` and `/tmp/hud_log_ingest.sock` (64 KB ring buffer) for live log streaming via `hud_probe --stream-logs`.
-- Opens an MHP session (`0xF1/0x05/0x000C`) and creates `TopFrame` (`0x08`), `Distance`/`Unit`/`ComingStreet` (`0x03`), `1.GuidingIcon`/`2.GuidingIcon` (`0x04`), and `1.LaneGuidance`/`2.LaneGuidance` (`0x04`) on `0x82/0x00`.
+- Opens an MHP session (`0xF1/0x05`, `func=0x0000`, `op=0x0C`) and creates `TopFrame` (`0x08`), `Distance`/`Unit`/`ComingStreet` (`0x03`), `1.GuidingIcon`/`2.GuidingIcon` (`0x04`), and `1.LaneGuidance`/`2.LaneGuidance` (`0x04`) on `0x82/0x00`.
 - **Split-Hash Diff Rendering**: Splits `icon_hash` and `lane_hash` from `content_hash` so routine distance countdown ticks update only `Distance`/`Unit` text without re-uploading or flickering the `1.GuidingIcon` vector canvas.
 - **Long-Route Keepalive & OEM Yield Recovery**:
   - Re-asserts full frame visibility every **12 seconds** when idle/unchanged so `HUDTerminal` cannot silently time out;
