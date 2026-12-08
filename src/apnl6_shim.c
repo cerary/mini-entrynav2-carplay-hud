@@ -240,15 +240,16 @@ int vmostConnect(VMost_MsgReceivedCb msg_cb, void *user_data, uint8_t use_glib_m
 int vmostMostMsgSend(VMost_Msg_t *msg) {
     ensure_init();
 
+    HudOemEvent ev;
+    int emit = 0;
+
     if (g_is_apnl6 && msg && msg->fblock_id == HUD_FBLOCK_ID && msg->inst_id == HUD_INST_ID && msg->data) {
-        HudOemEvent ev;
         memset(&ev, 0, sizeof(ev));
         ev.magic[0] = HUD_OEM_MAGIC_0;
         ev.magic[1] = HUD_OEM_MAGIC_1;
         ev.func_id  = msg->func_id;
         ev.op_type  = (uint16_t)(msg->op_type & 0xFFFFu);
 
-        int emit = 0;
         if (msg->func_id == HUD_FUNC_CREATE_INSTANCE && msg->data_len >= 3) {
             uint16_t handle = rd_be16(msg->data);
             uint8_t obj_type = msg->data[2];
@@ -271,6 +272,11 @@ int vmostMostMsgSend(VMost_Msg_t *msg) {
                 ev.obj_inst = obj_inst;
                 ev.val      = msg->data[2];
                 emit = 1;
+            } else if (msg->data[2] == 0 && obj_inst != 0) {
+                ev.kind     = HUD_OEM_EV_CHILD_TOUCH;
+                ev.obj_inst = obj_inst;
+                ev.val      = 0;
+                emit = 1;
             }
         } else if (msg->func_id == HUD_FUNC_RELEASE_INSTANCE && msg->data_len >= 2) {
             uint16_t obj_inst = rd_be16(msg->data);
@@ -290,12 +296,21 @@ int vmostMostMsgSend(VMost_Msg_t *msg) {
                 ev.extra_inst = inst_on;
                 emit = 1;
             }
-        }
-        if (emit) {
-            send_dgram(&g_obs_addr, &ev, sizeof(ev));
+        } else if ((msg->func_id == HUD_FUNC_TEXTAREA_SET_TEXT ||
+                    msg->func_id == HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS) && msg->data_len >= 2) {
+            uint16_t obj_inst = rd_be16(msg->data);
+            if (obj_inst != 0 && !track_is_frame_inst(obj_inst)) {
+                ev.kind     = HUD_OEM_EV_CHILD_TOUCH;
+                ev.obj_inst = obj_inst;
+                emit = 1;
+            }
         }
     }
 
     if (!g_real_send) return -1;
-    return g_real_send(msg);
+    int rc = g_real_send(msg);
+    if (emit) {
+        send_dgram(&g_obs_addr, &ev, sizeof(ev));
+    }
+    return rc;
 }

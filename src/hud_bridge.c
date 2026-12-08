@@ -26,8 +26,12 @@
 #include "iap2_rgd.h"
 #include "vmost_api.h"
 
-#define HUD_LOG_RING_CAP    (64 * 1024)
-#define HUD_LOG_MAX_CLIENTS 4
+#define HUD_LOG_RING_CAP               (64 * 1024)
+#define HUD_LOG_MAX_CLIENTS            4
+#define HUD_OEM_ACK_COALESCE_MS        60ULL   /* coalesce burst acks before single restore */
+#define HUD_OEM_EXT_CREATE_COALESCE_MS 150ULL  /* brief settle after EXTERNAL CREATE ack */
+#define HUD_OEM_ACK_TIMEOUT_MS         3500ULL /* fallback restore if HW ack is ever lost */
+#define HUD_INFLIGHT_STALE_MS          4000ULL /* auto-expire stale self in-flight counters */
 
 /* Creation handles */
 enum {
@@ -88,6 +92,16 @@ typedef struct {
     uint16_t lane_front;
     uint8_t  lane_was_visible;
     int      need_full_restore;
+    int      oem_wait_ack;
+    uint16_t oem_wait_func;
+    uint16_t oem_wait_inst;
+    uint64_t oem_wait_deadline_ms;
+    uint64_t restore_at_ms;
+    uint8_t  inflight_vis[H_MAX];
+    uint8_t  inflight_text[H_MAX];
+    uint8_t  inflight_rm[H_MAX];
+    uint8_t  inflight_sw[H_MAX];
+    uint64_t last_our_tx_ms;
     uint32_t last_hash;
     uint32_t last_icon_hash;
     uint32_t last_lane_hash;
@@ -112,13 +126,6 @@ static HudOemState g_oem = { { 0 }, 0, 0, -1, 0 };
 
 static int hud_oem_is_active(void) {
     return g_oem.active_count > 0;
-}
-
-static int hud_oem_is_own_inst(uint16_t inst) {
-    if (!g_hud.open || inst == 0) return 0;
-    return inst == g_hud.frame_id || inst == g_hud.dist_id || inst == g_hud.unit_id ||
-           inst == g_hud.street_id || inst == g_hud.icon1_id || inst == g_hud.icon2_id ||
-           inst == g_hud.lane1_id || inst == g_hud.lane2_id;
 }
 
 static int hud_oem_find_active(uint16_t inst) {
@@ -156,6 +163,25 @@ static uint64_t now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 #endif
+
+static void hud_wait_oem_ack(uint64_t tnow, uint16_t func_id, uint16_t inst_id) {
+    if (!g_hud.open || inst_id == 0) return;
+    g_hud.need_full_restore = 1;
+    g_hud.oem_wait_ack = 1;
+    g_hud.oem_wait_func = func_id;
+    g_hud.oem_wait_inst = inst_id;
+    g_hud.oem_wait_deadline_ms = tnow + HUD_OEM_ACK_TIMEOUT_MS;
+    g_hud.restore_at_ms = 0;
+}
+
+static void hud_schedule_coalesced_restore(uint64_t tnow, uint64_t delay_ms) {
+    if (!g_hud.open) return;
+    g_hud.need_full_restore = 1;
+    uint64_t target = tnow + delay_ms;
+    if (g_hud.restore_at_ms == 0 || target > g_hud.restore_at_ms) {
+        g_hud.restore_at_ms = target;
+    }
+}
 
 static void log_ring_append(const char *data, size_t len) {
     for (size_t i = 0; i < len; i++) {
@@ -306,12 +332,76 @@ static int is_our_handle(uint16_t h) {
     return h >= H_FRAME && h <= H_LANE2;
 }
 
-static int is_our_inst(uint16_t inst_id) {
+static int our_inst_slot(uint16_t inst_id) {
     if (inst_id == 0) return 0;
-    return inst_id == g_hud.frame_id || inst_id == g_hud.dist_id ||
-           inst_id == g_hud.unit_id  || inst_id == g_hud.street_id ||
-           inst_id == g_hud.icon1_id || inst_id == g_hud.icon2_id ||
-           inst_id == g_hud.lane1_id || inst_id == g_hud.lane2_id;
+    if (inst_id == g_hud.frame_id)  return H_FRAME;
+    if (inst_id == g_hud.dist_id)   return H_DIST;
+    if (inst_id == g_hud.unit_id)   return H_UNIT;
+    if (inst_id == g_hud.street_id) return H_STREET;
+    if (inst_id == g_hud.icon1_id)  return H_ICON1;
+    if (inst_id == g_hud.icon2_id)  return H_ICON2;
+    if (inst_id == g_hud.lane1_id)  return H_LANE1;
+    if (inst_id == g_hud.lane2_id)  return H_LANE2;
+    return 0;
+}
+
+static int is_our_inst(uint16_t inst_id) {
+    return our_inst_slot(inst_id) != 0;
+}
+
+static void hud_expire_stale_inflight(uint64_t tnow) {
+    if (g_hud.last_our_tx_ms != 0 && tnow > g_hud.last_our_tx_ms &&
+        (tnow - g_hud.last_our_tx_ms) > HUD_INFLIGHT_STALE_MS) {
+        memset(g_hud.inflight_vis, 0, sizeof(g_hud.inflight_vis));
+        memset(g_hud.inflight_text, 0, sizeof(g_hud.inflight_text));
+        memset(g_hud.inflight_rm, 0, sizeof(g_hud.inflight_rm));
+        memset(g_hud.inflight_sw, 0, sizeof(g_hud.inflight_sw));
+        g_hud.last_our_tx_ms = 0;
+    }
+}
+
+static void hud_note_our_tx(uint16_t func_id, uint16_t inst_id) {
+    if (!g_hud.open || g_hud_opening) return;
+    int slot = our_inst_slot(inst_id);
+    if (slot <= 0 || slot >= H_MAX) return;
+    uint64_t tnow = now_ms();
+    hud_expire_stale_inflight(tnow);
+    uint8_t *ctr = NULL;
+    if (func_id == HUD_FUNC_SET_VISIBILITY) ctr = &g_hud.inflight_vis[slot];
+    else if (func_id == HUD_FUNC_TEXTAREA_SET_TEXT) ctr = &g_hud.inflight_text[slot];
+    else if (func_id == HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS) ctr = &g_hud.inflight_rm[slot];
+    else if (func_id == HUD_FUNC_SWITCH_VISIBILITY) ctr = &g_hud.inflight_sw[slot];
+    if (ctr && *ctr < 255) (*ctr)++;
+    g_hud.last_our_tx_ms = tnow;
+}
+
+/* Returns: 1 if consumed as our own in-flight ack, 2 if matched pending OEM ack, 0 otherwise. */
+static int hud_on_hw_ack(uint16_t func_id, uint32_t op_type, uint16_t inst_id) {
+    if (!g_hud.open || inst_id == 0) return 0;
+    uint64_t tnow = now_ms();
+    hud_expire_stale_inflight(tnow);
+    int slot = our_inst_slot(inst_id);
+    if (slot > 0 && slot < H_MAX) {
+        uint8_t *ctr = NULL;
+        if (func_id == HUD_FUNC_SET_VISIBILITY) ctr = &g_hud.inflight_vis[slot];
+        else if (func_id == HUD_FUNC_TEXTAREA_SET_TEXT) ctr = &g_hud.inflight_text[slot];
+        else if (func_id == HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS) ctr = &g_hud.inflight_rm[slot];
+        else if (func_id == HUD_FUNC_SWITCH_VISIBILITY) ctr = &g_hud.inflight_sw[slot];
+        if (ctr && *ctr > 0) {
+            (*ctr)--;
+            return 1;
+        }
+    }
+    if (g_hud.oem_wait_ack && func_id == g_hud.oem_wait_func && inst_id == g_hud.oem_wait_inst) {
+        bridge_log("[HUD_OEM_ACK] rx func=0x%04x op=0x%02x inst=0x%04x -> restore",
+                   (unsigned)func_id, (unsigned)op_type, (unsigned)inst_id);
+        event_log("[HUD_OEM_ACK] rx func=0x%04x op=0x%02x inst=0x%04x -> restore",
+                  (unsigned)func_id, (unsigned)op_type, (unsigned)inst_id);
+        g_hud.oem_wait_ack = 0;
+        hud_schedule_coalesced_restore(tnow, HUD_OEM_ACK_COALESCE_MS);
+        return 2;
+    }
+    return 0;
 }
 
 static int is_our_write_func(uint16_t func_id) {
@@ -403,13 +493,20 @@ static void on_most_msg(const VMost_Msg_t *msg, void *user_data) {
                            (unsigned)handle, (unsigned)inst_id);
                 event_log("[HUD_RX] EXTERNAL CREATE handle=%u inst=0x%04x",
                           (unsigned)handle, (unsigned)inst_id);
+                if (g_hud.open && is_our_inst(inst_id)) {
+                    hud_schedule_coalesced_restore(now_ms(), HUD_OEM_EXT_CREATE_COALESCE_MS);
+                }
             }
             return;
         }
         if (msg->func_id == HUD_FUNC_SET_VISIBILITY) {
-            if (msg->op_type == 0x0D && msg->data && msg->data_len >= 2 &&
-                is_our_inst(get_be16(msg->data))) {
-                return;
+            if ((msg->op_type == 0x0D || msg->op_type == 0x0C) &&
+                msg->data && msg->data_len >= 2) {
+                uint16_t rx_inst = get_be16(msg->data);
+                int ack_rc = hud_on_hw_ack(msg->func_id, msg->op_type, rx_inst);
+                if (ack_rc != 0 || is_our_inst(rx_inst)) {
+                    return;
+                }
             }
             char hex[40];
             format_hex_bytes(msg->data, msg->data_len, 16, hex, sizeof(hex));
@@ -444,6 +541,18 @@ static void on_most_msg(const VMost_Msg_t *msg, void *user_data) {
                 event_log("[HUD_WARN] SIZE inst=0x%04x returned 0x0", (unsigned)g_queried_inst);
             }
             return;
+        }
+        if ((msg->op_type == 0x0D || msg->op_type == 0x0C) &&
+            (msg->func_id == HUD_FUNC_SWITCH_VISIBILITY ||
+             msg->func_id == HUD_FUNC_TEXTAREA_SET_TEXT ||
+             msg->func_id == HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS ||
+             msg->func_id == HUD_FUNC_RELEASE_INSTANCE) &&
+            msg->data && msg->data_len >= 2) {
+            uint16_t rx_inst = get_be16(msg->data);
+            int ack_rc = hud_on_hw_ack(msg->func_id, msg->op_type, rx_inst);
+            if (ack_rc != 0 || is_our_inst(rx_inst)) {
+                return;
+            }
         }
         if (msg->op_type == 0x0D && is_our_write_func(msg->func_id) &&
             (!msg->data || msg->data_len < 2 || is_our_inst(get_be16(msg->data)))) {
@@ -567,16 +676,20 @@ static int send_hud_set_vis(uint16_t dev, uint16_t inst_id, uint8_t vis) {
     uint8_t buf[3];
     put_be16(buf, inst_id);
     buf[2] = vis;
-    return send_msg_type(dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_SET_VISIBILITY,
-                         VMOST_OP_START_RESULT, 2, buf, sizeof(buf));
+    int rc = send_msg_type(dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_SET_VISIBILITY,
+                           VMOST_OP_START_RESULT, 2, buf, sizeof(buf));
+    if (rc == 0) hud_note_our_tx(HUD_FUNC_SET_VISIBILITY, inst_id);
+    return rc;
 }
 
 static int send_hud_switch_vis(uint16_t dev, uint16_t inst1, uint16_t inst2) {
     uint8_t buf[4];
     put_be16(buf, inst1);
     put_be16(buf + 2, inst2);
-    return send_msg_type(dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_SWITCH_VISIBILITY,
-                         VMOST_OP_START_RESULT, 2, buf, sizeof(buf));
+    int rc = send_msg_type(dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_SWITCH_VISIBILITY,
+                           VMOST_OP_START_RESULT, 2, buf, sizeof(buf));
+    if (rc == 0) hud_note_our_tx(HUD_FUNC_SWITCH_VISIBILITY, inst1);
+    return rc;
 }
 
 static int send_hud_release(uint16_t dev, uint16_t inst_id) {
@@ -590,8 +703,10 @@ static int send_hud_text(uint16_t dev, uint16_t inst_id, const char *text) {
     uint8_t buf[260];
     put_be16(buf, inst_id);
     size_t enc_len = hud_encode_most_string(text, g_force_ascii, buf + 2, sizeof(buf) - 2);
-    return send_msg_type(dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_TEXTAREA_SET_TEXT,
-                         VMOST_OP_START_RES_ACK, 2, buf, (uint16_t)(2 + enc_len));
+    int rc = send_msg_type(dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_TEXTAREA_SET_TEXT,
+                           VMOST_OP_START_RES_ACK, 2, buf, (uint16_t)(2 + enc_len));
+    if (rc == 0) hud_note_our_tx(HUD_FUNC_TEXTAREA_SET_TEXT, inst_id);
+    return rc;
 }
 
 static int send_hud_u16_u8(uint16_t dev, uint16_t func, uint32_t op, uint16_t inst_id, uint8_t val) {
@@ -604,7 +719,11 @@ static int send_hud_u16_u8(uint16_t dev, uint16_t func, uint32_t op, uint16_t in
 static int send_hud_u16(uint16_t dev, uint16_t func, uint32_t op, uint16_t inst_id) {
     uint8_t buf[2];
     put_be16(buf, inst_id);
-    return send_msg_type(dev, HUD_FBLOCK_ID, HUD_INST_ID, func, op, 2, buf, sizeof(buf));
+    int rc = send_msg_type(dev, HUD_FBLOCK_ID, HUD_INST_ID, func, op, 2, buf, sizeof(buf));
+    if (rc == 0 && func == HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS) {
+        hud_note_our_tx(HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS, inst_id);
+    }
+    return rc;
 }
 
 static int send_hud_polygon(uint16_t dev, uint16_t inst_id, const HudPolygonCmd *cmd) {
@@ -784,7 +903,7 @@ static int hud_session_open(int vmost_fd, uint16_t dev_override) {
 
         int frc = vmostMostPacketizerFlush(dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_TERMINAL_INTERFACE, 0);
         if (frc != 0) bridge_log("Flush(create) -> %d (%s)", frc, vmostErrToString(frc));
-        pump_until(vmost_fd, 2500, all_core_created);
+        pump_until(vmost_fd, 4500, all_core_created);
         if (all_core_created()) {
             if (!all_all_created()) {
                 /* Brief settle for optional 2nd buffer / lanes without stalling 3.9s if unsupported */
@@ -859,9 +978,11 @@ static void hud_session_render_frame(int vmost_fd, const HudRenderFrame *frame, 
     g_stage = "hud_session_render";
 
     uint16_t dev = g_hud.dev;
+    int icon_changed = (frame->icon_hash != g_hud.last_icon_hash);
+    int street_changed = (strcmp(g_hud.last_street, frame->street_text) != 0);
 
     /* GuidingIcon (120x72): redraw on geometry change OR explicit full restore/refresh */
-    if (force_full || frame->icon_hash != g_hud.last_icon_hash) {
+    if (force_full || icon_changed) {
         uint16_t icon_back = (g_hud.icon2_id && g_hud.icon_front == g_hud.icon1_id)
                                  ? g_hud.icon2_id
                                  : g_hud.icon1_id;
@@ -929,8 +1050,9 @@ static void hud_session_render_frame(int vmost_fd, const HudRenderFrame *frame, 
         snprintf(g_hud.last_street, sizeof(g_hud.last_street), "%s", frame->street_text);
     }
 
-    /* Assert frame visibility only on initial draw or explicit full restore/refresh (never on dist ticks) */
-    if (g_hud.last_hash == 0 || force_full) {
+    /* Assert frame visibility on initial draw, full restore, or maneuver/street change
+     * (never on 1Hz distance-only ticks). Self-heals if anything externally hid TopFrame. */
+    if (g_hud.last_hash == 0 || force_full || icon_changed || street_changed) {
         send_hud_set_vis(dev, g_hud.frame_id, 1);
         send_hud_set_vis(dev, g_hud.dist_id, 1);
         send_hud_set_vis(dev, g_hud.unit_id, 1);
@@ -1012,7 +1134,6 @@ static void hud_oem_handle_event(int vmost_fd, const HudOemEvent *ev) {
 
     int was_active = hud_oem_is_active();
     if (ev->kind == HUD_OEM_EV_SET_VIS) {
-        if (hud_oem_is_own_inst(ev->obj_inst)) return;
         if (ev->val != 0) {
             hud_oem_add_active(ev->obj_inst);
             if (!was_active && hud_oem_is_active()) {
@@ -1021,40 +1142,50 @@ static void hud_oem_handle_event(int vmost_fd, const HudOemEvent *ev) {
                 event_log("[HUD_OEM_YIELD] apnl6 0x0204 inst=0x%04x op=0x%02x vis=%u -> yielding HUD",
                           (unsigned)ev->obj_inst, (unsigned)ev->op_type, (unsigned)ev->val);
                 if (g_hud.open && g_hud.frame_id != 0) {
-                    send_hud_set_vis(g_hud.dev, g_hud.frame_id, 0);
-                    vmostMostPacketizerFlush(g_hud.dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_TERMINAL_INTERFACE, 0);
-                    pump_until(vmost_fd, 20, NULL);
+                    if (ev->obj_inst != g_hud.frame_id) {
+                        send_hud_set_vis(g_hud.dev, g_hud.frame_id, 0);
+                        vmostMostPacketizerFlush(g_hud.dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_TERMINAL_INTERFACE, 0);
+                        pump_until(vmost_fd, 20, NULL);
+                    }
                     g_hud.need_full_restore = 1;
+                    g_hud.oem_wait_ack = 0;
+                    g_hud.restore_at_ms = 0;
                 }
             }
         } else {
             hud_oem_remove_active(ev->obj_inst);
             if (was_active && !hud_oem_is_active()) {
-                bridge_log("[HUD_OEM_CLEAR] apnl6 0x0204 inst=0x%04x vis=0 -> OEM clear; ready to restore",
+                bridge_log("[HUD_OEM_CLEAR] apnl6 0x0204 inst=0x%04x vis=0 -> OEM clear; waiting HW ack",
                            (unsigned)ev->obj_inst);
-                event_log("[HUD_OEM_CLEAR] apnl6 0x0204 inst=0x%04x vis=0 -> OEM clear; ready to restore",
+                event_log("[HUD_OEM_CLEAR] apnl6 0x0204 inst=0x%04x vis=0 -> OEM clear; waiting HW ack",
                           (unsigned)ev->obj_inst);
                 if (g_hud.open) {
-                    g_hud.need_full_restore = 1;
+                    hud_wait_oem_ack(now_ms(), HUD_FUNC_SET_VISIBILITY, ev->obj_inst);
                 }
+            } else if (!was_active && g_hud.open && g_hud.frame_id != 0 && ev->obj_inst == g_hud.frame_id) {
+                bridge_log("[HUD_OEM_SHARED_HIDE] apnl6 0x0204 inst=0x%04x vis=0 -> waiting HW ack",
+                           (unsigned)ev->obj_inst);
+                event_log("[HUD_OEM_SHARED_HIDE] apnl6 0x0204 inst=0x%04x vis=0 -> waiting HW ack",
+                          (unsigned)ev->obj_inst);
+                hud_wait_oem_ack(now_ms(), HUD_FUNC_SET_VISIBILITY, ev->obj_inst);
             }
         }
     } else if (ev->kind == HUD_OEM_EV_RELEASE) {
         hud_oem_remove_active(ev->obj_inst);
         if (was_active && !hud_oem_is_active()) {
-            bridge_log("[HUD_OEM_CLEAR] apnl6 0x0203 inst=0x%04x released -> OEM clear; ready to restore",
+            bridge_log("[HUD_OEM_CLEAR] apnl6 0x0203 inst=0x%04x released -> OEM clear; waiting HW ack",
                        (unsigned)ev->obj_inst);
-            event_log("[HUD_OEM_CLEAR] apnl6 0x0203 inst=0x%04x released -> OEM clear; ready to restore",
+            event_log("[HUD_OEM_CLEAR] apnl6 0x0203 inst=0x%04x released -> OEM clear; waiting HW ack",
                       (unsigned)ev->obj_inst);
             if (g_hud.open) {
-                g_hud.need_full_restore = 1;
+                hud_wait_oem_ack(now_ms(), HUD_FUNC_RELEASE_INSTANCE, ev->obj_inst);
             }
         }
     } else if (ev->kind == HUD_OEM_EV_SWITCH_VIS) {
         if (ev->obj_inst != 0) {
             hud_oem_remove_active(ev->obj_inst);
         }
-        if (ev->extra_inst != 0 && !hud_oem_is_own_inst(ev->extra_inst)) {
+        if (ev->extra_inst != 0) {
             hud_oem_add_active(ev->extra_inst);
         }
         if (!was_active && hud_oem_is_active()) {
@@ -1063,19 +1194,39 @@ static void hud_oem_handle_event(int vmost_fd, const HudOemEvent *ev) {
             event_log("[HUD_OEM_YIELD] apnl6 0x020e off=0x%04x on=0x%04x -> yielding HUD",
                       (unsigned)ev->obj_inst, (unsigned)ev->extra_inst);
             if (g_hud.open && g_hud.frame_id != 0) {
-                send_hud_set_vis(g_hud.dev, g_hud.frame_id, 0);
-                vmostMostPacketizerFlush(g_hud.dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_TERMINAL_INTERFACE, 0);
-                pump_until(vmost_fd, 20, NULL);
+                if (ev->extra_inst != g_hud.frame_id) {
+                    send_hud_set_vis(g_hud.dev, g_hud.frame_id, 0);
+                    vmostMostPacketizerFlush(g_hud.dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_TERMINAL_INTERFACE, 0);
+                    pump_until(vmost_fd, 20, NULL);
+                }
                 g_hud.need_full_restore = 1;
+                g_hud.oem_wait_ack = 0;
+                g_hud.restore_at_ms = 0;
             }
         } else if (was_active && !hud_oem_is_active()) {
-            bridge_log("[HUD_OEM_CLEAR] apnl6 0x020e off=0x%04x on=0x%04x -> OEM clear; ready to restore",
+            bridge_log("[HUD_OEM_CLEAR] apnl6 0x020e off=0x%04x on=0x%04x -> OEM clear; waiting HW ack",
                        (unsigned)ev->obj_inst, (unsigned)ev->extra_inst);
-            event_log("[HUD_OEM_CLEAR] apnl6 0x020e off=0x%04x on=0x%04x -> OEM clear; ready to restore",
+            event_log("[HUD_OEM_CLEAR] apnl6 0x020e off=0x%04x on=0x%04x -> OEM clear; waiting HW ack",
                       (unsigned)ev->obj_inst, (unsigned)ev->extra_inst);
             if (g_hud.open) {
-                g_hud.need_full_restore = 1;
+                hud_wait_oem_ack(now_ms(), HUD_FUNC_SWITCH_VISIBILITY, ev->obj_inst);
             }
+        } else if (!was_active && !hud_oem_is_active() && g_hud.open && g_hud.frame_id != 0 &&
+                   ev->obj_inst == g_hud.frame_id) {
+            bridge_log("[HUD_OEM_SHARED_HIDE] apnl6 0x020e off=0x%04x on=0x%04x -> waiting HW ack",
+                       (unsigned)ev->obj_inst, (unsigned)ev->extra_inst);
+            event_log("[HUD_OEM_SHARED_HIDE] apnl6 0x020e off=0x%04x on=0x%04x -> waiting HW ack",
+                      (unsigned)ev->obj_inst, (unsigned)ev->extra_inst);
+            hud_wait_oem_ack(now_ms(), HUD_FUNC_SWITCH_VISIBILITY, ev->obj_inst);
+        }
+    } else if (ev->kind == HUD_OEM_EV_CHILD_TOUCH) {
+        if (!was_active && !hud_oem_is_active() && g_hud.open &&
+            is_our_inst(ev->obj_inst) && ev->obj_inst != g_hud.frame_id) {
+            bridge_log("[HUD_OEM_CHILD_TOUCH] apnl6 func=0x%04x inst=0x%04x -> waiting HW ack",
+                       (unsigned)ev->func_id, (unsigned)ev->obj_inst);
+            event_log("[HUD_OEM_CHILD_TOUCH] apnl6 func=0x%04x inst=0x%04x -> waiting HW ack",
+                      (unsigned)ev->func_id, (unsigned)ev->obj_inst);
+            hud_wait_oem_ack(now_ms(), ev->func_id, ev->obj_inst);
         }
     } else if (ev->kind == HUD_OEM_EV_CREATE) {
         bridge_log("[HUD_OEM_CREATE] apnl6 0x0200 handle=0x%04x type=0x%02x",
@@ -1118,14 +1269,51 @@ static void oem_obs_drain(int vmost_fd) {
     }
 }
 
+static int hud_bridge_ingest_rgd(RgdState *st, const uint8_t *buf, size_t len, uint64_t tnow) {
+    if (!st) return 0;
+    uint8_t prev_rs = st->route_state;
+    if (!rgd_state_ingest(st, buf, len, tnow)) return 0;
+    /* When route guidance restarts or finishes rerouting within the 2.5s debounce
+     * window, the HUD session stays open and the first frame hash may match the
+     * previous route; force a full restore + SetVisibility(frame_id, 1). */
+    if (g_hud.open && prev_rs != st->route_state && (prev_rs == 0 || prev_rs == 3) &&
+        (st->route_state == 1 || st->route_state == 2 || st->route_state == 5 || st->route_state == 6)) {
+        g_hud.oem_wait_ack = 0;
+        g_hud.need_full_restore = 1;
+        g_hud.restore_at_ms = 0;
+    }
+    return 1;
+}
+
 static uint64_t hud_bridge_tick_active(int vmost_fd, const HudRenderFrame *frame, int state_dirty, uint64_t tnow) {
     if (!g_hud.open || !frame || !frame->visible) return tnow;
     if (hud_oem_is_active()) return tnow;
 
-    if (g_hud.need_full_restore || g_hud.last_hash == 0) {
+    if (g_hud.last_hash == 0) {
+        g_hud.oem_wait_ack = 0;
         g_hud.need_full_restore = 0;
+        g_hud.restore_at_ms = 0;
         hud_session_render_frame(vmost_fd, frame, 1);
         tnow = now_ms();
+    } else if (g_hud.oem_wait_ack) {
+        if (tnow >= g_hud.oem_wait_deadline_ms) {
+            bridge_log("[HUD_OEM_ACK_TIMEOUT] func=0x%04x inst=0x%04x -> fallback restore",
+                       (unsigned)g_hud.oem_wait_func, (unsigned)g_hud.oem_wait_inst);
+            event_log("[HUD_OEM_ACK_TIMEOUT] func=0x%04x inst=0x%04x -> fallback restore",
+                      (unsigned)g_hud.oem_wait_func, (unsigned)g_hud.oem_wait_inst);
+            g_hud.oem_wait_ack = 0;
+            g_hud.need_full_restore = 0;
+            g_hud.restore_at_ms = 0;
+            hud_session_render_frame(vmost_fd, frame, 1);
+            tnow = now_ms();
+        }
+    } else if (g_hud.need_full_restore) {
+        if (g_hud.restore_at_ms == 0 || tnow >= g_hud.restore_at_ms) {
+            g_hud.need_full_restore = 0;
+            g_hud.restore_at_ms = 0;
+            hud_session_render_frame(vmost_fd, frame, 1);
+            tnow = now_ms();
+        }
     } else if (state_dirty || frame->content_hash != g_hud.last_hash) {
         hud_session_render_frame(vmost_fd, frame, 0);
         tnow = now_ms();
@@ -1190,7 +1378,7 @@ int main(int argc, char **argv) {
             close_log_sockets();
             return 1;
         }
-        bridge_log("Listening on %s (v=0.13.42, ascii=%d, oem_obs=%s, log_stream=%s)",
+        bridge_log("Listening on %s (v=0.14.9, ascii=%d, oem_obs=%s, log_stream=%s)",
                    CARPLAY_RGD_SOCK_PATH, g_force_ascii,
                    (g_oem.obs_fd >= 0) ? HUD_OEM_OBS_SOCK_PATH : "off",
                    (g_log_stream_listen_fd >= 0) ? HUD_LOG_STREAM_SOCK_PATH : "off");
@@ -1312,7 +1500,7 @@ int main(int argc, char **argv) {
                     else if (mid == IAP2_MSG_ROUTE_GUIDANCE_MANEUVER) rx5202_cnt++;
                     else if (mid == IAP2_MSG_LANE_GUIDANCE_INFO) rx5204_cnt++;
                 }
-                if (rgd_state_ingest(&st, buf, (size_t)n, tnow)) {
+                if (hud_bridge_ingest_rgd(&st, buf, (size_t)n, tnow)) {
                     state_dirty = 1;
                 }
             }

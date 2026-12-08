@@ -107,6 +107,20 @@ static uint32_t display_mutations(const MockBusStats *b) {
            b->circle_mutations + b->remove_all_mutations;
 }
 
+static void emit_hw_ack(uint16_t func_id, uint16_t inst_id) {
+    uint8_t pay[2] = { (uint8_t)(inst_id >> 8), (uint8_t)(inst_id & 0xFF) };
+    VMost_Msg_t m;
+    memset(&m, 0, sizeof(m));
+    m.dev_addr = 0x0101;
+    m.fblock_id = HUD_FBLOCK_ID;
+    m.inst_id = HUD_INST_ID;
+    m.func_id = func_id;
+    m.op_type = 0x0D;
+    m.data_len = sizeof(pay);
+    m.data = pay;
+    on_most_msg(&m, NULL);
+}
+
 static void setup_open_session(uint64_t t_ms) {
     memset(&g_hud, 0, sizeof(g_hud));
     memset(&g_bus, 0, sizeof(g_bus));
@@ -244,13 +258,38 @@ int main(void) {
     ev.obj_inst = 0x0043;
     ev.extra_inst = 0;
     ev.val = 0;
+    g_test_now_ms = 96500;
     hud_oem_handle_event(-1, &ev);
     assert(hud_oem_is_active() == 0);
     assert(g_hud.need_full_restore == 1);
+    assert(g_hud.oem_wait_ack == 1);
+    assert(g_hud.oem_wait_func == HUD_FUNC_SET_VISIBILITY);
+    assert(g_hud.oem_wait_inst == 0x0043);
+    assert(g_hud.oem_wait_deadline_ms == 96500 + HUD_OEM_ACK_TIMEOUT_MS);
 
-    hud_bridge_tick_active(-1, &f3, 0, 97000);
-    assert(display_mutations(&g_bus) > after_yield);
+    /* Before HW ack arrives -> must NOT race apnl6's buffered vis=0 flush */
+    g_test_now_ms = 96530;
+    hud_bridge_tick_active(-1, &f3, 0, 96530);
+    assert(display_mutations(&g_bus) == after_yield);
+    assert(g_hud.oem_wait_ack == 1);
+
+    /* HW broadcasts 0x0204 op=0x0D for 0x0043 -> clears wait and schedules 60ms coalesce restore */
+    g_test_now_ms = 96540;
+    emit_hw_ack(HUD_FUNC_SET_VISIBILITY, 0x0043);
+    assert(g_hud.oem_wait_ack == 0);
+    assert(g_hud.restore_at_ms == 96540 + HUD_OEM_ACK_COALESCE_MS);
+
+    g_test_now_ms = 96610;
+    hud_bridge_tick_active(-1, &f3, 0, 96610);
+    uint32_t after_ack_restore = display_mutations(&g_bus);
+    assert(after_ack_restore > after_yield);
     assert(strcmp(g_hud.last_dist, "120") == 0);
+    assert(g_hud.need_full_restore == 0);
+
+    /* 5s later -> ZERO redundant second-pass mutations */
+    g_test_now_ms = 101610;
+    hud_bridge_tick_active(-1, &f3, 0, 101610);
+    assert(display_mutations(&g_bus) == after_ack_restore);
 
     /* Case 3: OEM hold survives session close, and 0x0203 release clears it */
     ev.kind = HUD_OEM_EV_SET_VIS;
@@ -420,6 +459,191 @@ int main(void) {
     hud_oem_handle_event(-1, &ev);
     assert(hud_oem_is_active() == 0);
     assert(g_hud.need_full_restore == 1);
+
+    /* Case 11: Shared TopFrame (0x0001) events from apnl6 must NEVER be ignored */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(120000);
+    hud_bridge_tick_active(-1, &f1, 1, 120050);
+    assert(g_hud.need_full_restore == 0);
+    uint32_t mut_before_shared = display_mutations(&g_bus);
+
+    /* 11a: apnl6 hides shared TopFrame 0x0001 while our own 0x0204 ack is still in-flight */
+    assert(g_hud.inflight_vis[H_FRAME] == 1);
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0;
+    ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_SET_VIS;
+    ev.func_id = HUD_FUNC_SET_VISIBILITY;
+    ev.obj_inst = g_hud.frame_id;
+    ev.val = 0;
+    g_test_now_ms = 120060;
+    hud_oem_handle_event(-1, &ev);
+    assert(hud_oem_is_active() == 0);
+    assert(g_hud.need_full_restore == 1);
+    assert(g_hud.oem_wait_ack == 1);
+    /* First 0x0204 ack is OUR OWN in-flight ack -> consumed without firing premature restore */
+    g_test_now_ms = 120080;
+    emit_hw_ack(HUD_FUNC_SET_VISIBILITY, g_hud.frame_id);
+    assert(g_hud.inflight_vis[H_FRAME] == 0);
+    assert(g_hud.oem_wait_ack == 1);
+    hud_bridge_tick_active(-1, &f1, 0, 120100);
+    assert(display_mutations(&g_bus) == mut_before_shared);
+    /* Second 0x0204 ack is apnl6's vis=0 execution ack -> triggers clean single restore */
+    g_test_now_ms = 120120;
+    emit_hw_ack(HUD_FUNC_SET_VISIBILITY, g_hud.frame_id);
+    assert(g_hud.oem_wait_ack == 0);
+    g_test_now_ms = 120200;
+    hud_bridge_tick_active(-1, &f1, 0, 120200);
+    assert(display_mutations(&g_bus) > mut_before_shared);
+    assert(g_hud.need_full_restore == 0);
+
+    /* 11b: apnl6 shows shared TopFrame 0x0001 -> yields WITHOUT hiding 0x0001, then restores on vis=0 */
+    uint32_t vis_before_yield = g_bus.set_vis_mutations;
+    ev.val = 1;
+    hud_oem_handle_event(-1, &ev);
+    assert(hud_oem_is_active() == 1);
+    assert(g_bus.set_vis_mutations == vis_before_yield);
+    assert(g_hud.need_full_restore == 1);
+    ev.val = 0;
+    hud_oem_handle_event(-1, &ev);
+    assert(hud_oem_is_active() == 0);
+    assert(g_hud.need_full_restore == 1);
+    g_hud.need_full_restore = 0;
+
+    /* 11c: apnl6 switches shared TopFrame 0x0001 off via 0x020e while not in yield -> schedules restore */
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0;
+    ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_SWITCH_VIS;
+    ev.func_id = HUD_FUNC_SWITCH_VISIBILITY;
+    ev.obj_inst = g_hud.frame_id;
+    ev.extra_inst = 0;
+    hud_oem_handle_event(-1, &ev);
+    assert(hud_oem_is_active() == 0);
+    assert(g_hud.need_full_restore == 1);
+
+    /* Case 12: Quick cancel + restart (rs=1 -> 0 -> 3 -> 1) within debounce forces full restore even on identical hash */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(130000);
+    hud_bridge_tick_active(-1, &f1, 1, 130050);
+    assert(g_hud.need_full_restore == 0);
+    uint32_t mut_before_restart = display_mutations(&g_bus);
+
+    RgdState rst;
+    rgd_state_init(&rst);
+    uint8_t pkt_rs1[] = { 0x40, 0x40, 0x00, 0x0B, 0x52, 0x01, 0x00, 0x05, 0x00, 0x01, 0x01 };
+    uint8_t pkt_rs0[] = { 0x40, 0x40, 0x00, 0x0B, 0x52, 0x01, 0x00, 0x05, 0x00, 0x01, 0x00 };
+    uint8_t pkt_rs3[] = { 0x40, 0x40, 0x00, 0x0B, 0x52, 0x01, 0x00, 0x05, 0x00, 0x01, 0x03 };
+    assert(hud_bridge_ingest_rgd(&rst, pkt_rs1, sizeof(pkt_rs1), 130100) == 1);
+    assert(g_hud.need_full_restore == 1); /* 0 -> 1 */
+    g_hud.need_full_restore = 0;
+    assert(hud_bridge_ingest_rgd(&rst, pkt_rs1, sizeof(pkt_rs1), 130200) == 1);
+    assert(g_hud.need_full_restore == 0); /* 1 -> 1 must not force redraw */
+    assert(hud_bridge_ingest_rgd(&rst, pkt_rs0, sizeof(pkt_rs0), 130500) == 1);
+    assert(g_hud.need_full_restore == 0);
+    assert(hud_bridge_ingest_rgd(&rst, pkt_rs3, sizeof(pkt_rs3), 131500) == 1);
+    assert(g_hud.need_full_restore == 0);
+    assert(hud_bridge_ingest_rgd(&rst, pkt_rs1, sizeof(pkt_rs1), 131800) == 1);
+    assert(g_hud.need_full_restore == 1); /* 3 -> 1 forces full restore */
+    hud_bridge_tick_active(-1, &f1, 1, 131850);
+    assert(display_mutations(&g_bus) > mut_before_restart);
+
+    /* Case 13: EXTERNAL CREATE colliding with active session inst schedules full restore */
+    setup_open_session(140000);
+    hud_bridge_tick_active(-1, &f1, 1, 140050);
+    assert(g_hud.need_full_restore == 0);
+    uint8_t ext_other[4] = { 0x00, 112, 0x00, 0x0b };
+    VMost_Msg_t ext_m;
+    memset(&ext_m, 0, sizeof(ext_m));
+    ext_m.dev_addr = 0x0101;
+    ext_m.fblock_id = HUD_FBLOCK_ID;
+    ext_m.inst_id = HUD_INST_ID;
+    ext_m.func_id = HUD_FUNC_CREATE_INSTANCE;
+    ext_m.op_type = 0x0D;
+    ext_m.data_len = sizeof(ext_other);
+    ext_m.data = ext_other;
+    on_most_msg(&ext_m, NULL);
+    assert(g_hud.need_full_restore == 0);
+    uint8_t ext_coll[4] = { 0x00, 106, 0x00, 0x06 };
+    ext_m.data = ext_coll;
+    on_most_msg(&ext_m, NULL);
+    assert(g_hud.need_full_restore == 1);
+    assert(g_hud.oem_wait_ack == 0);
+    assert(g_hud.restore_at_ms == 140000 + HUD_OEM_EXT_CREATE_COALESCE_MS);
+
+    /* Case 14: HUD_OEM_EV_CHILD_TOUCH burst waits for last widget HW ack, and falls back on timeout */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(150000);
+    hud_bridge_tick_active(-1, &f1, 1, 150050);
+    /* Drain self in-flight acks from initial render */
+    g_test_now_ms = 155000;
+    assert(g_hud.need_full_restore == 0);
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0;
+    ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_CHILD_TOUCH;
+    ev.func_id = HUD_FUNC_TEXTAREA_SET_TEXT;
+    ev.obj_inst = 0x000c; /* TopFrame2 child, not ours */
+    hud_oem_handle_event(-1, &ev);
+    assert(g_hud.need_full_restore == 0);
+
+    /* Burst: street (0x0210) then icon2 (0x0220) -> waits for last (icon2 0x0220) */
+    ev.obj_inst = g_hud.street_id;
+    hud_oem_handle_event(-1, &ev);
+    ev.func_id = HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS;
+    ev.obj_inst = g_hud.icon2_id;
+    hud_oem_handle_event(-1, &ev);
+    assert(g_hud.oem_wait_ack == 1);
+    assert(g_hud.oem_wait_func == HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS);
+    assert(g_hud.oem_wait_inst == g_hud.icon2_id);
+
+    /* Earlier street ack does NOT trigger early restore */
+    uint32_t mut_before_child = display_mutations(&g_bus);
+    emit_hw_ack(HUD_FUNC_TEXTAREA_SET_TEXT, g_hud.street_id);
+    assert(g_hud.oem_wait_ack == 1);
+    hud_bridge_tick_active(-1, &f1, 0, 155050);
+    assert(display_mutations(&g_bus) == mut_before_child);
+
+    /* Last widget ack triggers single restore after 60ms coalesce */
+    g_test_now_ms = 155100;
+    emit_hw_ack(HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS, g_hud.icon2_id);
+    assert(g_hud.oem_wait_ack == 0);
+    g_test_now_ms = 155170;
+    hud_bridge_tick_active(-1, &f1, 0, 155170);
+    uint32_t mut_after_child = display_mutations(&g_bus);
+    assert(mut_after_child > mut_before_child);
+
+    /* Case 14b: Lost HW ack falls back cleanly after 3500ms safety timeout */
+    g_test_now_ms = 160000;
+    ev.func_id = HUD_FUNC_TEXTAREA_SET_TEXT;
+    ev.obj_inst = g_hud.street_id;
+    hud_oem_handle_event(-1, &ev);
+    assert(g_hud.oem_wait_ack == 1);
+    g_test_now_ms = 163000;
+    hud_bridge_tick_active(-1, &f1, 0, 163000);
+    assert(display_mutations(&g_bus) == mut_after_child);
+    g_test_now_ms = 163500;
+    hud_bridge_tick_active(-1, &f1, 0, 163500);
+    assert(display_mutations(&g_bus) > mut_after_child);
+    assert(g_hud.oem_wait_ack == 0);
+    assert(g_hud.need_full_restore == 0);
+
+    /* Case 15: Street change self-heals TopFrame visibility while distance-only tick does not */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(170000);
+    hud_bridge_tick_active(-1, &f1, 1, 170050);
+    uint32_t vis_after_first = g_bus.set_vis_mutations;
+    HudRenderFrame f_dist = make_frame(201, "400");
+    hud_bridge_tick_active(-1, &f_dist, 1, 171050);
+    assert(g_bus.set_vis_mutations == vis_after_first);
+    HudRenderFrame f_street = make_frame(202, "350");
+    snprintf(f_street.street_text, sizeof(f_street.street_text), "进入 宝吉路");
+    hud_bridge_tick_active(-1, &f_street, 1, 172050);
+    assert(g_bus.set_vis_mutations > vis_after_first);
 
     printf("test_hud_bridge: ALL TESTS PASSED\n");
     return 0;
