@@ -47,7 +47,7 @@
 - **车道引导**：`0x5204` 的车道位置、状态和分支角直接合成绘制在 `1.GuidingIcon` 顶部 `27px` 区域；白色指示可用或推荐方向，灰色保留其他方向。它不是从中控画面裁出的一条图片。
 - **原厂 `DestinationMan` 风格到达终点与状态兜底**：对齐 `libVMostAdapter.so` 到达渲染规范，以 `0x021E HUD_CIRCLE_FILLED` 实心圆标配指向圆点的向上箭头呈现；同时支持 `ManeuverType = 10/12/24/25/27`（含左/右偏置 S 弯）及 `RouteState = 2 (Arrived)` 强制兜底（自动隐藏旧车道条并优先展示 `DestinationName`）。
 - **原生中文/CJK 编码（`UTF-16BE`）**：遵循 `libvmostcpp.so.1.6.0` `writeMOSTString` 规则，纯 ASCII 走 `0x01` 编码，含中文或非 ASCII 自动编码为 `0x00` + **UTF-16 Big-Endian** + `0x0000`，在原厂风挡 HUD 清晰显示高德/Apple/百度中文路名与目的地。
-- **纯事件驱动刷新与原厂避让**：`hud_bridge` 采用分级 `FNV-1a` 哈希对比（拆分 `icon_hash`/`lane_hash`/`content_hash`）与双缓冲切换，静止画面零冗余总线发包；短暂无路线状态有 2.5 秒防抖；可配合 `apnl6-hud-shim.so` 在原厂导航/测速预警弹出时毫秒级让屏并自动整帧恢复；会话建立后若收到 HUD 错误则释放会话并退避 5 秒。
+- **纯事件驱动刷新与原厂硬件回执避让**：`hud_bridge` 采用分级 `FNV-1a` 哈希对比（拆分 `icon_hash`/`lane_hash`/`content_hash`）与双缓冲切换，静止画面零冗余总线发包；短暂无路线状态有 2.5 秒防抖；配合 `apnl6-hud-shim.so` 实现**硬件回执驱动的精准让屏与退让清理**（原厂预警占用共享 `TopFrame` 时自动隐藏 CarPlay 残留的距离/单位/车道与另一块双缓冲图标避免重叠，原厂退下并收到 `0x0C/0x0D` 回执后 `60 ms` 瞬时整帧恢复）；会话建立后若收到 HUD 错误则释放会话并退避 5 秒。
 
 ---
 
@@ -115,7 +115,7 @@ hud-port/
 │   └── rgd_listen.c                  # /tmp/carplay_rgd.sock 实时抓包解码器（支持 --redact 脱敏）
 ├── tests/
 │   ├── test_hud_render.c             # 渲染器与 iAP2 状态机主机端单元测试（-Wall -Wextra -Werror）
-│   ├── test_hud_bridge.c             # 桥接调度器/协议/避让主机端单元测试（10 组回归用例）
+│   ├── test_hud_bridge.c             # 桥接调度器/协议/避让主机端单元测试（16 组回归用例）
 │   └── check_diagnostic_assets.py    # 编译期 ELF 校验（禁止落盘日志 API 与调试后门）
 └── systemd/
     ├── hud-bridge.service            # hud_bridge 独立 systemd 服务模板（WantedBy=multi-user.target）
@@ -166,15 +166,15 @@ hud-port/
 - 向 `0xF1/0x05`（`func=0x0000`, `op=0x0C`）打开 MHP 通道，向 `0x82/0x00` 创建并按原厂 `0x022B` 格式挂载：
   - `TopFrame` (`0x08`)、`Distance`/`Unit`/`ComingStreet` (`0x01`)、`1.GuidingIcon`/`2.GuidingIcon` (`0x04`)、`1.LaneGuidance`/`2.LaneGuidance` (`0x04`)；绘图与显隐命令（`0x0204`/`0x020E`/`0x0219`/`0x021B`/`0x021C`/`0x021D`/`0x021E`/`0x0220`）统一对齐原厂 `apnnavc` 的 `op=0x08` (`START_RESULT`)。
 - **分级哈希差异渲染**：将 `icon_hash`、`lane_hash` 与整体 `content_hash` 拆分；日常每秒距离倒计时仅刷新 `Distance`/`Unit` 文本，不重复擦写/双缓冲切换图形画布，消除闪烁并降低 MOST 总线负载。
-- **纯事件驱动与原厂预警精准避让**：
-  - 配合 `apnl6-hud-shim.so` 被动旁听原厂 `apnl6` 的顶层 `TopFrame`/`TopFrame2`（测速拍照预警）/`TopFrame3` 显隐与释放事件，通过 `/tmp/hud_oem_obs.sock` 毫秒级让屏并自动整帧恢复；无原厂导航车型亦可在无 `apnl6` 时独立运行；
+- **纯事件驱动与原厂预警硬件回执避让**：
+  - 配合 `apnl6-hud-shim.so` 被动旁听原厂 `apnl6` 的顶层 `TopFrame`/`TopFrame2`（测速拍照预警）/`TopFrame3` 显隐、子控件改写与硬件回执事件，通过 `/tmp/hud_oem_obs.sock` 实现精准退让与恢复：共享 `TopFrame` 弹出原厂预警时自动隐藏 CarPlay 残留的距离/单位/车道线与未占用双缓冲图标（不碰原厂文字与图标），预警退下收到 `apnl6` 硬件回执后 `60 ms` 内自动整帧恢复；无原厂导航车型亦可在无 `apnl6` 时独立运行；
   - 静止画面零冗余发包、零轮询；收到 HUD `Error`/`ErrorAck` 时释放当前会话并暂停 5 秒给原厂界面让位（开启会话期间的可选控件错误不误触发重连）。
   - `--test-lanes` 显示 8 秒测试画面后释放会话；`[RGD]` 在普通导航模式记录状态与报文计数，不记录路名。
 
 #### 4. [`src/apnl6_shim.c`](src/apnl6_shim.c) → `apnl6-hud-shim.so`（可选，中规原厂导航避让）
 只读 `LD_PRELOAD` 旁听库（不修改原厂任何报文、不启线程、不落盘，仅对 `/opt/navi/asia_navi/apnl6` 生效，使用 `pthread_once` 线程安全初始化）：
 - 监听 `apnl6` 发往 `0x82/0x00` 的 `0x0200 CCreateInstance (type == 0x08 HUD_TYPE_FRAME)` 与 `0x0201 CGetInstance ("TopFrame*")`，从回包 `ResultAck` 自动学习顶层原厂 Frame（`TopFrame`、`TopFrame2` 测速拍照预警、`TopFrame3` 路口视图）的精确 `InstanceID`，使用有界自清理表过滤全部子控件干扰；
-- 仅当顶层原厂 Frame 发生 `0x0204` 显隐、`0x020E` 切换或 `0x0203` 释放时，通过非阻塞 `/tmp/hud_oem_obs.sock` 通知 `hud_bridge` 毫秒级让屏或恢复；无原厂导航车型无需加载此库。
+- 在顶层原厂 Frame 发生 `0x0204` 显隐、`0x020E` 切换、`0x0203` 释放，以及共享子控件发生 `0x0204(vis=0)`/`0x0210`/`0x0220` 改写或收到 `vmostd` 发回给 `apnl6` 的 `0x0C/0x0D/0x0F` 硬件回执时，在调用原厂 `vmostMostMsgSend()` 之后通过非阻塞 `/tmp/hud_oem_obs.sock` 通知 `hud_bridge`，消除竞态并驱动毫秒级退让与恢复；无原厂导航车型无需加载此库。
 
 #### 5. [`src/hud_probe.c`](src/hud_probe.c) 与 [`src/rgd_listen.c`](src/rgd_listen.c)
 - `hud_probe`：用于验证本机 MOST 地址、`MPR`、自动探测 `0x82/0x00` 设备地址（`--status` / `--probe-read` / `--test-draw`，其中 `--test-draw` 会同步只读查询并打印 `0x0C01 CHUDSelection` 显示位掩码），以及通过 `--stream-logs` 从 `/tmp/hud_log.sock` 实时流式输出日志。
@@ -254,7 +254,8 @@ systemctl start CARPLAY.service
 
 | 版本 / 提交 | 核心优化与改进项 |
 |---|---|
-| **`v0.13.42`**（当前） | • **根治 `CARPLAY` 断连/重连潜在崩溃（`carplay-shim.so`）**：通过原厂 `ICinemoIAP_AddRef` / `ICinemoIAP_Release` 持有正式 COM 引用计数，彻底消除 `CARPLAY` 经 vtable 释放 `ICinemoIAP*` 后后台线程调用 `StartRouteGuidanceUpdates` 的 Use-After-Free 风险；将后台 `StartRGD` 改为基于 `CLOCK_MONOTONIC` 的非阻塞状态机避免队列阻塞丢包；支持解析已有 `0x001E` 的真实 `ComponentID` 并在全部导出入口校验 `CARPLAY` 进程。<br>• **无原厂导航车型全链路协议对齐**：新增 `0x82/0x00` 逻辑地址 `0xFFFF` 自动发现；修正 MHP 建链报文为原厂 `0xF1/0x05 func=0x0000 op=0x0C` 并补齐 `0xF1/0x06` 监听；对照原厂 `apnnavc` 修复 `0x022B FRAME_ADD_ITEM` 载荷为 `[frame_id, item_id, 0x00, role]` 与 `HUD_TYPE_TEXTAREA = 0x01`；将 `0x0204`/`0x020E`/`0x0219`/`0x021D`/`0x021E`/`0x0220` 统一对齐原厂 `op=0x08` (`START_RESULT`)，显著降低 MOST 回包负载；`hud_probe --test-draw` 新增只读 `0x0C01 CHUDSelection` 诊断。<br>• **桥接与旁听稳定性加固（`hud_bridge` / `apnl6-hud-shim.so`）**：`apnl6-hud-shim.so` 改为 `pthread_once` 初始化、有界自清理 handle/inst 表并新增 `0x0201 CGetInstance` 监听；`hud_bridge` 隔离开启会话期间可选控件 `0x0F Error`、补齐 `vmost_fd` `POLLERR\|POLLHUP` 防空转与 `0x020E` 完整避让状态机、缩短建链等待、消除首帧空画布闪烁并完善 `0x0C04 0×0` 告警与失败退出 socket 清理。<br>• **通用开机自启与安全重启**：`systemd/hud-bridge*.service` 切换为 `WantedBy=multi-user.target` 兼容无原厂导航车型；文档补全 `CARPLAY.service` `KillMode=none` 安全重启步骤；`test_hud_bridge.c` 扩充至 10 组回归单测。 |
+| **`v0.14.11`**（当前稳定版） | • **原厂共享 `TopFrame` 预警精准退让（彻底消除图标套框与距离重叠）**：实车抓包确认中规 `apnl6` 弹出“限速摄像头”等预警时复用共享 `TopFrame (0x0001)`，仅改写 `0x0002` 文字与 `0x0005/0x0006` 其中一块图标缓冲；`hud_bridge` 现记录原厂近 2 秒内写入的子控件，在共享 `TopFrame` 触发 `HUD_OEM_YIELD` 时自动隐藏原厂未碰的 CarPlay 残留控件（`0x0003` 距离、`0x0004` 单位、`0x0009/0x000a` 车道线及另一块双缓冲图标），完整保留原厂预警画面，退下后再全量恢复。<br>• **硬件回执驱动的毫秒级恢复（取代固定延时盲等）**：`apnl6-hud-shim.so` 改为先执行 `g_real_send()` 再发通知（根治 `vis=0/1` 发送竞态），新增共享子控件触碰事件（`HUD_OEM_EV_CHILD_TOUCH`）并在 `shim_msg_cb` 直接转发 `vmostd` 发回给 `apnl6` 的 `0x0C/0x0D/0x0F` 硬件回执（`HUD_OEM_EV_HW_ACK`）；`hud_bridge` 维护每槽位自发在途计数，收到原厂清屏回执后 `60 ms` 合并秒恢复（子控件触碰回执 `200 ms` 合并防抢跑，另设 `1500 ms` 兜底超时）；路名/动作变化时自动自愈 `TopFrame` 可见性，`CREATE_INSTANCE` 等待扩至 `4500 ms` 杜绝重复建链。<br>• **协议合规与 SSH 管道退出加固**：修正 `0x021C FillMode` 严格限定在原厂 `{2, 3}`；`hud_probe --stream-logs` 增加 `SIGHUP`、父进程退出与 `stdout` `POLLHUP\|POLLERR` 监听，防止 SSH 断开时残留进程拖超时 EntryNav2 `sshd@*.service` 触发 `ResetManager` 重启；实车不插线连续运行 50+ 分钟零重启、零 HUD 消失验证通过；`test_hud_bridge.c` 扩充至 **16 组**回归单测。 |
+| **`v0.13.42`** | • **根治 `CARPLAY` 断连/重连潜在崩溃（`carplay-shim.so`）**：通过原厂 `ICinemoIAP_AddRef` / `ICinemoIAP_Release` 持有正式 COM 引用计数，彻底消除 `CARPLAY` 经 vtable 释放 `ICinemoIAP*` 后后台线程调用 `StartRouteGuidanceUpdates` 的 Use-After-Free 风险；将后台 `StartRGD` 改为基于 `CLOCK_MONOTONIC` 的非阻塞状态机避免队列阻塞丢包；支持解析已有 `0x001E` 的真实 `ComponentID` 并在全部导出入口校验 `CARPLAY` 进程。<br>• **无原厂导航车型全链路协议对齐**：新增 `0x82/0x00` 逻辑地址 `0xFFFF` 自动发现；修正 MHP 建链报文为原厂 `0xF1/0x05 func=0x0000 op=0x0C` 并补齐 `0xF1/0x06` 监听；对照原厂 `apnnavc` 修复 `0x022B FRAME_ADD_ITEM` 载荷为 `[frame_id, item_id, 0x00, role]` 与 `HUD_TYPE_TEXTAREA = 0x01`；将 `0x0204`/`0x020E`/`0x0219`/`0x021D`/`0x021E`/`0x0220` 统一对齐原厂 `op=0x08` (`START_RESULT`)，显著降低 MOST 回包负载；`hud_probe --test-draw` 新增只读 `0x0C01 CHUDSelection` 诊断。<br>• **桥接与旁听稳定性加固（`hud_bridge` / `apnl6-hud-shim.so`）**：`apnl6-hud-shim.so` 改为 `pthread_once` 初始化、有界自清理 handle/inst 表并新增 `0x0201 CGetInstance` 监听；`hud_bridge` 隔离开启会话期间可选控件 `0x0F Error`、补齐 `vmost_fd` `POLLERR\|POLLHUP` 防空转与 `0x020E` 完整避让状态机、缩短建链等待、消除首帧空画布闪烁并完善 `0x0C04 0×0` 告警与失败退出 socket 清理。<br>• **通用开机自启与安全重启**：`systemd/hud-bridge*.service` 切换为 `WantedBy=multi-user.target` 兼容无原厂导航车型；文档补全 `CARPLAY.service` `KillMode=none` 安全重启步骤；`test_hud_bridge.c` 扩充至 10 组回归单测。 |
 | **`v0.13.32`** | • **原厂导航 / 测速预警精准避让（`apnl6-hud-shim.so`）**：新增极简只读 `LD_PRELOAD` 旁听库（`src/apnl6_shim.c`、`include/hud_oem_obs.h`），被动拦截 EntryNav2 中规导航 `apnl6` 的 `vmostConnect()` 与 `vmostMostMsgSend()`；自动从 `0x0200 CCreateInstance (type=0x08 HUD_TYPE_FRAME)` + `ResultAck` 学习顶层原厂 Frame（`TopFrame`、`TopFrame2` 测速拍照预警、`TopFrame3` 路口视图）的精确 `InstanceID`，完全过滤子控件干扰，并通过非阻塞 Unix Socket `/tmp/hud_oem_obs.sock` 毫秒级通知 `hud_bridge` 让屏停画与自动整帧恢复。<br>• **纯事件驱动与精简去冗余（`hud_bridge`）**：彻底移除失效的 `0x0205 CIsVisible` 轮询（`--poll-vis`）、12 秒空闲全量强刷、死保活时间戳与 15 秒盲猜超时恢复；OEM 避让状态独立于 `HudSession`，CarPlay 重连或路线结束不丢状态；高速无更新时零总线发包。<br>• **车机全链路零日志落盘**：`hud_bridge` 仅使用固定 64 KB 内存环形缓冲 + `/tmp/hud_log.sock` 按需流式回传，`systemd` 模板均设 `StandardOutput/Error=null`；新增 `tests/check_diagnostic_assets.py` 编译期自动校验。<br>• **部署模板与单测**：新增 `systemd/apnl6.service.d/` 临时与持久化 drop-in（带 3 次异常重启退回保护），同步更新 `build.sh` 与宿主机 C 单测 `tests/test_hud_bridge.c`。 |
 | **`v0.13.16`** | • **复合布局与尺寸放大**：将多车道条合成到 `1.GuidingIcon`（`120×72`）顶部 `27px` 区域（高度提升约 `1.6×` 且与距离对齐），下方 `45px` 缩放展示转向箭头，`HUD_MAX_POLYS` 扩至 `96`。<br>• **文本清洗与跨导航切换**：新增 `sanitize_street_text()` 过滤非 BMP Emoji 与换行并截断至 24 字；忽略空路名增量覆盖；切换 Apple/高德等导航源或新路线更短时自动清理旧动作与车道缓存，并增加最近动作回退。<br>• **分级哈希差异渲染**：拆分 `icon_hash`/`lane_hash` 与 `content_hash`，日常倒计时仅更新文本，减少无效矢量重绘。<br>• **实时日志流与 Shim 有界兜底**：`hud_bridge` 新增 `/tmp/hud_log.sock`（64 KB 环形缓冲）与 `hud_probe --stream-logs` 实时回传；`carplay-shim.so` 日志改走非阻塞数据报并在离线时限制 32 KB 回滚。<br>• **原厂让权超时恢复与时钟修复**：修复 `EXTERNAL CREATE` 触发时 `tnow` 无符号下溢立即误恢复的竞态；在车机 `0x0205`（`IsVisible`）无回复时，15 秒温和恢复后自动清除 `oem_preempted`，避免整趟行程被锁死在 15 秒刷新一次；新增 `tests/test_hud_bridge.c` 调度器主机单测。<br>• *历史待验证项（已于 `v0.13.32` 解决）*：原厂导航/测速预警弹窗的检测与让权已通过 `apnl6-hud-shim.so` 监听顶层 `TopFrame`/`TopFrame2`/`TopFrame3` 完成闭环。 |
 | **`d2d6598` / `ec7ee08`** | • 严格对齐 EntryNav2 `0x021E` 圆弧硬件坐标系（`0 = 3 点钟逆时针`、`0.1°` 精度），修复转角/掉头/环岛弧段方向并补充几何回归测试。<br>• 完善双语架构文档与各模块协议细节说明。 |
