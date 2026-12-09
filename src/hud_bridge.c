@@ -28,7 +28,8 @@
 
 #define HUD_LOG_RING_CAP               (64 * 1024)
 #define HUD_LOG_MAX_CLIENTS            4
-#define HUD_OEM_ACK_COALESCE_MS        60ULL   /* coalesce burst acks before single restore */
+#define HUD_OEM_ACK_COALESCE_MS         60ULL   /* coalesce burst acks after OEM clear */
+#define HUD_OEM_CHILD_TOUCH_COALESCE_MS 200ULL  /* wait for apnl6 draw->TopFrame vis=1 after 0x0210/0x0220 */
 #define HUD_OEM_EXT_CREATE_COALESCE_MS 150ULL  /* brief settle after EXTERNAL CREATE ack */
 #define HUD_OEM_ACK_TIMEOUT_MS         1500ULL /* fallback restore if HW ack is ever lost */
 #define HUD_OEM_CHILD_WRITE_WINDOW_MS  2000ULL /* recent apnl6 0x0210/0x0220 write window */
@@ -174,6 +175,12 @@ static void hud_wait_oem_ack(uint64_t tnow, uint16_t func_id, uint16_t inst_id) 
     g_hud.oem_wait_inst = inst_id;
     g_hud.oem_wait_deadline_ms = tnow + HUD_OEM_ACK_TIMEOUT_MS;
     g_hud.restore_at_ms = 0;
+}
+
+static uint64_t hud_ack_coalesce_delay(uint16_t func_id) {
+    return (func_id == HUD_FUNC_TEXTAREA_SET_TEXT || func_id == HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS)
+               ? HUD_OEM_CHILD_TOUCH_COALESCE_MS
+               : HUD_OEM_ACK_COALESCE_MS;
 }
 
 static void hud_schedule_coalesced_restore(uint64_t tnow, uint64_t delay_ms) {
@@ -395,12 +402,15 @@ static int hud_on_hw_ack(uint16_t func_id, uint32_t op_type, uint16_t inst_id) {
         }
     }
     if (g_hud.oem_wait_ack && func_id == g_hud.oem_wait_func && inst_id == g_hud.oem_wait_inst) {
-        bridge_log("[HUD_OEM_ACK] rx func=0x%04x op=0x%02x inst=0x%04x -> restore",
-                   (unsigned)func_id, (unsigned)op_type, (unsigned)inst_id);
-        event_log("[HUD_OEM_ACK] rx func=0x%04x op=0x%02x inst=0x%04x -> restore",
-                  (unsigned)func_id, (unsigned)op_type, (unsigned)inst_id);
+        uint64_t delay_ms = hud_ack_coalesce_delay(func_id);
+        bridge_log("[HUD_OEM_ACK] rx func=0x%04x op=0x%02x inst=0x%04x -> restore in %llums",
+                   (unsigned)func_id, (unsigned)op_type, (unsigned)inst_id,
+                   (unsigned long long)delay_ms);
+        event_log("[HUD_OEM_ACK] rx func=0x%04x op=0x%02x inst=0x%04x -> restore in %llums",
+                  (unsigned)func_id, (unsigned)op_type, (unsigned)inst_id,
+                  (unsigned long long)delay_ms);
         g_hud.oem_wait_ack = 0;
-        hud_schedule_coalesced_restore(tnow, HUD_OEM_ACK_COALESCE_MS);
+        hud_schedule_coalesced_restore(tnow, delay_ms);
         return 2;
     }
     return 0;
@@ -1305,15 +1315,16 @@ static void hud_oem_handle_event(int vmost_fd, const HudOemEvent *ev) {
             ev->func_id == g_hud.oem_wait_func &&
             (ev->obj_inst == 0 || ev->obj_inst == g_hud.oem_wait_inst)) {
             uint64_t tnow = now_ms();
+            uint64_t delay_ms = hud_ack_coalesce_delay(ev->func_id);
             g_hud.oem_wait_ack = 0;
             g_hud.oem_wait_deadline_ms = 0;
-            hud_schedule_coalesced_restore(tnow, HUD_OEM_ACK_COALESCE_MS);
+            hud_schedule_coalesced_restore(tnow, delay_ms);
             bridge_log("[HUD_OEM_ACK] apnl6 rx func=0x%04x inst=0x%04x op=0x%02x -> restore in %llums",
                        (unsigned)ev->func_id, (unsigned)ev->obj_inst, (unsigned)ev->op_type,
-                       (unsigned long long)HUD_OEM_ACK_COALESCE_MS);
+                       (unsigned long long)delay_ms);
             event_log("[HUD_OEM_ACK] apnl6 rx func=0x%04x inst=0x%04x op=0x%02x -> restore in %llums",
                       (unsigned)ev->func_id, (unsigned)ev->obj_inst, (unsigned)ev->op_type,
-                      (unsigned long long)HUD_OEM_ACK_COALESCE_MS);
+                      (unsigned long long)delay_ms);
         }
     } else if (ev->kind == HUD_OEM_EV_CREATE) {
         bridge_log("[HUD_OEM_CREATE] apnl6 0x0200 handle=0x%04x type=0x%02x",

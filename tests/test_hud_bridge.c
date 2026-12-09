@@ -613,12 +613,16 @@ int main(void) {
     hud_bridge_tick_active(-1, &f1, 0, 155050);
     assert(display_mutations(&g_bus) == mut_before_child);
 
-    /* Last widget ack triggers single restore after 60ms coalesce */
+    /* Last widget ack (0x0220) waits 200ms coalesce so an upcoming OEM TopFrame vis=1 yield can cancel cleanly */
     g_test_now_ms = 155100;
     emit_hw_ack(HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS, g_hud.icon2_id);
     assert(g_hud.oem_wait_ack == 0);
-    g_test_now_ms = 155170;
-    hud_bridge_tick_active(-1, &f1, 0, 155170);
+    assert(g_hud.restore_at_ms == 155100 + HUD_OEM_CHILD_TOUCH_COALESCE_MS);
+    g_test_now_ms = 155180; /* 80ms later: still coalescing, does not race apnl6's draw->vis=1 gap */
+    hud_bridge_tick_active(-1, &f1, 0, 155180);
+    assert(display_mutations(&g_bus) == mut_before_child);
+    g_test_now_ms = 155310;
+    hud_bridge_tick_active(-1, &f1, 0, 155310);
     uint32_t mut_after_child = display_mutations(&g_bus);
     assert(mut_after_child > mut_before_child);
 
