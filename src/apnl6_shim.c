@@ -207,18 +207,34 @@ static void apnl6_shim_ctor(void) {
 
 static void shim_msg_cb(const VMost_Msg_t *msg, void *user_data) {
     if (g_is_apnl6 && msg && msg->fblock_id == HUD_FBLOCK_ID && msg->inst_id == HUD_INST_ID &&
-        (msg->func_id == HUD_FUNC_CREATE_INSTANCE || msg->func_id == HUD_FUNC_GET_INSTANCE) &&
-        (msg->op_type == 0x0Du || msg->op_type == 0x0Cu) &&
-        msg->data && msg->data_len >= 4) {
-        uint16_t handle = rd_be16(msg->data);
-        uint16_t inst_id = rd_be16(msg->data + 2);
-        if (track_consume_handle(handle) && inst_id != 0) {
-            track_add_inst(inst_id);
-            char line[128];
-            int n = snprintf(line, sizeof(line),
-                             "[APNL6_SHIM] learned OEM Frame func=0x%04x handle=%u -> inst=0x%04x",
-                             (unsigned)msg->func_id, (unsigned)handle, (unsigned)inst_id);
-            if (n > 0) shim_log_line(line);
+        (msg->op_type == 0x0Du || msg->op_type == 0x0Cu || msg->op_type == 0x0Fu)) {
+        if ((msg->func_id == HUD_FUNC_CREATE_INSTANCE || msg->func_id == HUD_FUNC_GET_INSTANCE) &&
+            (msg->op_type == 0x0Du || msg->op_type == 0x0Cu) &&
+            msg->data && msg->data_len >= 4) {
+            uint16_t handle = rd_be16(msg->data);
+            uint16_t inst_id = rd_be16(msg->data + 2);
+            if (track_consume_handle(handle) && inst_id != 0) {
+                track_add_inst(inst_id);
+                char line[128];
+                int n = snprintf(line, sizeof(line),
+                                 "[APNL6_SHIM] learned OEM Frame func=0x%04x handle=%u -> inst=0x%04x",
+                                 (unsigned)msg->func_id, (unsigned)handle, (unsigned)inst_id);
+                if (n > 0) shim_log_line(line);
+            }
+        } else if (msg->func_id == HUD_FUNC_SET_VISIBILITY ||
+                   msg->func_id == HUD_FUNC_RELEASE_INSTANCE ||
+                   msg->func_id == HUD_FUNC_SWITCH_VISIBILITY ||
+                   msg->func_id == HUD_FUNC_TEXTAREA_SET_TEXT ||
+                   msg->func_id == HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS) {
+            HudOemEvent ack;
+            memset(&ack, 0, sizeof(ack));
+            ack.magic[0] = HUD_OEM_MAGIC_0;
+            ack.magic[1] = HUD_OEM_MAGIC_1;
+            ack.kind     = HUD_OEM_EV_HW_ACK;
+            ack.func_id  = msg->func_id;
+            ack.obj_inst = (msg->data && msg->data_len >= 2) ? rd_be16(msg->data) : 0;
+            ack.op_type  = (uint16_t)(msg->op_type & 0xFFFFu);
+            send_dgram(&g_obs_addr, &ack, sizeof(ack));
         }
     }
     if (g_real_msg_cb) {

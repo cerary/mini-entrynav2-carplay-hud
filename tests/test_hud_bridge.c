@@ -17,6 +17,7 @@ typedef struct {
     uint32_t poly_mutations;
     uint32_t circle_mutations;
     uint32_t remove_all_mutations;
+    uint32_t vis0_mask;
     uint16_t last_text_inst;
     uint16_t last_dev_addr;
     uint8_t  last_fblock_id;
@@ -73,6 +74,10 @@ int vmostMostMsgSend(VMost_Msg_t *msg) {
     if (msg->fblock_id == HUD_FBLOCK_ID) {
         if (msg->func_id == HUD_FUNC_SET_VISIBILITY) {
             g_bus.set_vis_mutations++;
+            if (msg->data && msg->data_len >= 3 && msg->data[2] == 0) {
+                uint16_t vi = ((uint16_t)msg->data[0] << 8) | msg->data[1];
+                if (vi < 32) g_bus.vis0_mask |= (1u << vi);
+            }
         } else if (msg->func_id == HUD_FUNC_TEXTAREA_SET_TEXT) {
             g_bus.text_mutations++;
             if (msg->data && msg->data_len >= 2) {
@@ -498,12 +503,13 @@ int main(void) {
     assert(display_mutations(&g_bus) > mut_before_shared);
     assert(g_hud.need_full_restore == 0);
 
-    /* 11b: apnl6 shows shared TopFrame 0x0001 -> yields WITHOUT hiding 0x0001, then restores on vis=0 */
-    uint32_t vis_before_yield = g_bus.set_vis_mutations;
+    /* 11b: apnl6 shows shared TopFrame 0x0001 -> yields WITHOUT hiding 0x0001 (hides stale CarPlay children), then restores on vis=0 */
+    g_bus.vis0_mask = 0;
     ev.val = 1;
     hud_oem_handle_event(-1, &ev);
     assert(hud_oem_is_active() == 1);
-    assert(g_bus.set_vis_mutations == vis_before_yield);
+    assert((g_bus.vis0_mask & (1u << g_hud.frame_id)) == 0);
+    assert((g_bus.vis0_mask & (1u << g_hud.dist_id)) != 0);
     assert(g_hud.need_full_restore == 1);
     ev.val = 0;
     hud_oem_handle_event(-1, &ev);
@@ -616,19 +622,45 @@ int main(void) {
     uint32_t mut_after_child = display_mutations(&g_bus);
     assert(mut_after_child > mut_before_child);
 
-    /* Case 14b: Lost HW ack falls back cleanly after 3500ms safety timeout */
+    /* Case 14b: Lost HW ack falls back cleanly after 1500ms safety timeout */
     g_test_now_ms = 160000;
     ev.func_id = HUD_FUNC_TEXTAREA_SET_TEXT;
     ev.obj_inst = g_hud.street_id;
     hud_oem_handle_event(-1, &ev);
     assert(g_hud.oem_wait_ack == 1);
-    g_test_now_ms = 163000;
-    hud_bridge_tick_active(-1, &f1, 0, 163000);
+    g_test_now_ms = 161200;
+    hud_bridge_tick_active(-1, &f1, 0, 161200);
     assert(display_mutations(&g_bus) == mut_after_child);
-    g_test_now_ms = 163500;
-    hud_bridge_tick_active(-1, &f1, 0, 163500);
-    assert(display_mutations(&g_bus) > mut_after_child);
+    g_test_now_ms = 161500;
+    hud_bridge_tick_active(-1, &f1, 0, 161500);
+    uint32_t mut_after_timeout = display_mutations(&g_bus);
+    assert(mut_after_timeout > mut_after_child);
     assert(g_hud.oem_wait_ack == 0);
+    assert(g_hud.need_full_restore == 0);
+
+    /* Case 14c: Forwarded HUD_OEM_EV_HW_ACK from apnl6_shim triggers fast 60ms restore */
+    g_test_now_ms = 165000;
+    ev.kind = HUD_OEM_EV_CHILD_TOUCH;
+    ev.func_id = HUD_FUNC_SET_VISIBILITY;
+    ev.obj_inst = g_hud.street_id;
+    hud_oem_handle_event(-1, &ev);
+    assert(g_hud.oem_wait_ack == 1);
+
+    g_test_now_ms = 165030;
+    HudOemEvent ack_ev;
+    memset(&ack_ev, 0, sizeof(ack_ev));
+    ack_ev.magic[0] = HUD_OEM_MAGIC_0;
+    ack_ev.magic[1] = HUD_OEM_MAGIC_1;
+    ack_ev.kind = HUD_OEM_EV_HW_ACK;
+    ack_ev.func_id = HUD_FUNC_SET_VISIBILITY;
+    ack_ev.obj_inst = 0; /* payload-less ResultAck matches by func_id */
+    ack_ev.op_type = 0x0D;
+    hud_oem_handle_event(-1, &ack_ev);
+    assert(g_hud.oem_wait_ack == 0);
+    assert(g_hud.restore_at_ms == 165030 + HUD_OEM_ACK_COALESCE_MS);
+    g_test_now_ms = 165100;
+    hud_bridge_tick_active(-1, &f1, 0, 165100);
+    assert(display_mutations(&g_bus) > mut_after_timeout);
     assert(g_hud.need_full_restore == 0);
 
     /* Case 15: Street change self-heals TopFrame visibility while distance-only tick does not */
@@ -644,6 +676,75 @@ int main(void) {
     snprintf(f_street.street_text, sizeof(f_street.street_text), "进入 宝吉路");
     hud_bridge_tick_active(-1, &f_street, 1, 172050);
     assert(g_bus.set_vis_mutations > vis_after_first);
+
+    /* Case 16: Shared TopFrame (0x0001) OEM yield hides stale CarPlay dist/unit/lane & unused icon buffer,
+     * while preserving TopFrame (0x0001) and the OEM-written street (0x0002) + active OEM icon (0x0005 or 0x0006). */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(180000);
+    g_hud.lane1_id = 0x0009;
+    g_hud.lane2_id = 0x000a;
+    hud_bridge_tick_active(-1, &f1, 1, 180050);
+
+    /* Alert #1: apnl6 writes street (0x0002) and clears/draws icon1 (0x0005), then shows TopFrame (0x0001) */
+    g_test_now_ms = 185000;
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0;
+    ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_CHILD_TOUCH;
+    ev.func_id = HUD_FUNC_TEXTAREA_SET_TEXT;
+    ev.obj_inst = g_hud.street_id;
+    hud_oem_handle_event(-1, &ev);
+
+    g_test_now_ms = 185010;
+    ev.func_id = HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS;
+    ev.obj_inst = g_hud.icon1_id;
+    hud_oem_handle_event(-1, &ev);
+
+    g_bus.vis0_mask = 0;
+    g_test_now_ms = 185050;
+    ev.kind = HUD_OEM_EV_SET_VIS;
+    ev.func_id = HUD_FUNC_SET_VISIBILITY;
+    ev.obj_inst = g_hud.frame_id;
+    ev.val = 1;
+    hud_oem_handle_event(-1, &ev);
+    assert(hud_oem_is_active() == 1);
+    assert((g_bus.vis0_mask & (1u << g_hud.frame_id)) == 0);   /* TopFrame kept visible for OEM */
+    assert((g_bus.vis0_mask & (1u << g_hud.street_id)) == 0);  /* OEM street text kept visible */
+    assert((g_bus.vis0_mask & (1u << g_hud.icon1_id)) == 0);   /* OEM icon1 kept visible */
+    assert((g_bus.vis0_mask & (1u << g_hud.dist_id)) != 0);    /* CarPlay dist hidden */
+    assert((g_bus.vis0_mask & (1u << g_hud.unit_id)) != 0);    /* CarPlay unit hidden */
+    assert((g_bus.vis0_mask & (1u << g_hud.icon2_id)) != 0);   /* CarPlay unused icon2 hidden */
+    assert((g_bus.vis0_mask & (1u << g_hud.lane1_id)) != 0);   /* CarPlay lane1 hidden */
+    assert((g_bus.vis0_mask & (1u << g_hud.lane2_id)) != 0);   /* CarPlay lane2 hidden */
+
+    /* Clear Alert #1 -> resets touch memory */
+    g_test_now_ms = 186000;
+    ev.val = 0;
+    hud_oem_handle_event(-1, &ev);
+    assert(hud_oem_is_active() == 0);
+
+    /* Alert #2: apnl6 uses alternate icon2 (0x0006) + street (0x0002) -> must hide icon1 (0x0005) and keep icon2 */
+    g_test_now_ms = 186500;
+    ev.kind = HUD_OEM_EV_CHILD_TOUCH;
+    ev.func_id = HUD_FUNC_TEXTAREA_SET_TEXT;
+    ev.obj_inst = g_hud.street_id;
+    hud_oem_handle_event(-1, &ev);
+    ev.func_id = HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS;
+    ev.obj_inst = g_hud.icon2_id;
+    hud_oem_handle_event(-1, &ev);
+
+    g_bus.vis0_mask = 0;
+    g_test_now_ms = 186520;
+    ev.kind = HUD_OEM_EV_SET_VIS;
+    ev.func_id = HUD_FUNC_SET_VISIBILITY;
+    ev.obj_inst = g_hud.frame_id;
+    ev.val = 1;
+    hud_oem_handle_event(-1, &ev);
+    assert((g_bus.vis0_mask & (1u << g_hud.icon2_id)) == 0);
+    assert((g_bus.vis0_mask & (1u << g_hud.icon1_id)) != 0);
+    assert((g_bus.vis0_mask & (1u << g_hud.street_id)) == 0);
+    assert((g_bus.vis0_mask & (1u << g_hud.dist_id)) != 0);
 
     printf("test_hud_bridge: ALL TESTS PASSED\n");
     return 0;

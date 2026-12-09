@@ -30,7 +30,8 @@
 #define HUD_LOG_MAX_CLIENTS            4
 #define HUD_OEM_ACK_COALESCE_MS        60ULL   /* coalesce burst acks before single restore */
 #define HUD_OEM_EXT_CREATE_COALESCE_MS 150ULL  /* brief settle after EXTERNAL CREATE ack */
-#define HUD_OEM_ACK_TIMEOUT_MS         3500ULL /* fallback restore if HW ack is ever lost */
+#define HUD_OEM_ACK_TIMEOUT_MS         1500ULL /* fallback restore if HW ack is ever lost */
+#define HUD_OEM_CHILD_WRITE_WINDOW_MS  2000ULL /* recent apnl6 0x0210/0x0220 write window */
 #define HUD_INFLIGHT_STALE_MS          4000ULL /* auto-expire stale self in-flight counters */
 
 /* Creation handles */
@@ -101,6 +102,7 @@ typedef struct {
     uint8_t  inflight_text[H_MAX];
     uint8_t  inflight_rm[H_MAX];
     uint8_t  inflight_sw[H_MAX];
+    uint64_t oem_child_write_ms[H_MAX];
     uint64_t last_our_tx_ms;
     uint32_t last_hash;
     uint32_t last_icon_hash;
@@ -1127,6 +1129,63 @@ static void close_log_sockets(void) {
     }
 }
 
+static int hud_oem_child_recently_wrote(uint16_t inst_id, uint64_t tnow) {
+    if (!g_hud.open || inst_id == 0) return 0;
+    int slot = our_inst_slot(inst_id);
+    if (slot <= 0 || slot >= H_MAX) return 0;
+    uint64_t ts = g_hud.oem_child_write_ms[slot];
+    return (ts != 0 && tnow >= ts && (tnow - ts) <= HUD_OEM_CHILD_WRITE_WINDOW_MS) ? 1 : 0;
+}
+
+static void hud_hide_stale_children_on_shared_yield(int vmost_fd, uint64_t tnow) {
+    if (!g_hud.open || g_hud.frame_id == 0) return;
+    unsigned mask = 0;
+    uint16_t kept_icon = 0;
+    if (g_hud.dist_id && !hud_oem_child_recently_wrote(g_hud.dist_id, tnow)) {
+        send_hud_set_vis(g_hud.dev, g_hud.dist_id, 0);
+        mask |= 0x01u;
+    }
+    if (g_hud.unit_id && !hud_oem_child_recently_wrote(g_hud.unit_id, tnow)) {
+        send_hud_set_vis(g_hud.dev, g_hud.unit_id, 0);
+        mask |= 0x02u;
+    }
+    if (g_hud.street_id && !hud_oem_child_recently_wrote(g_hud.street_id, tnow)) {
+        send_hud_set_vis(g_hud.dev, g_hud.street_id, 0);
+        mask |= 0x04u;
+    }
+    int i1_oem = hud_oem_child_recently_wrote(g_hud.icon1_id, tnow);
+    int i2_oem = hud_oem_child_recently_wrote(g_hud.icon2_id, tnow);
+    if (i1_oem && !i2_oem) {
+        kept_icon = g_hud.icon1_id;
+        if (g_hud.icon2_id) {
+            send_hud_set_vis(g_hud.dev, g_hud.icon2_id, 0);
+            mask |= 0x10u;
+        }
+    } else if (i2_oem && !i1_oem) {
+        kept_icon = g_hud.icon2_id;
+        if (g_hud.icon1_id) {
+            send_hud_set_vis(g_hud.dev, g_hud.icon1_id, 0);
+            mask |= 0x08u;
+        }
+    }
+    if (g_hud.lane1_id && !hud_oem_child_recently_wrote(g_hud.lane1_id, tnow)) {
+        send_hud_set_vis(g_hud.dev, g_hud.lane1_id, 0);
+        mask |= 0x20u;
+    }
+    if (g_hud.lane2_id && !hud_oem_child_recently_wrote(g_hud.lane2_id, tnow)) {
+        send_hud_set_vis(g_hud.dev, g_hud.lane2_id, 0);
+        mask |= 0x40u;
+    }
+    if (mask != 0) {
+        vmostMostPacketizerFlush(g_hud.dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_TERMINAL_INTERFACE, 0);
+        pump_until(vmost_fd, 20, NULL);
+        bridge_log("[HUD_OEM_YIELD] shared frame 0x%04x: hid CarPlay widgets (mask=0x%02x, kept_icon=0x%04x)",
+                   (unsigned)g_hud.frame_id, mask, (unsigned)kept_icon);
+        event_log("[HUD_OEM_YIELD] shared frame 0x%04x: hid CarPlay widgets (mask=0x%02x, kept_icon=0x%04x)",
+                  (unsigned)g_hud.frame_id, mask, (unsigned)kept_icon);
+    }
+}
+
 static void hud_oem_handle_event(int vmost_fd, const HudOemEvent *ev) {
     if (!ev || ev->magic[0] != HUD_OEM_MAGIC_0 || ev->magic[1] != HUD_OEM_MAGIC_1) return;
     g_oem.ever_seen = 1;
@@ -1146,6 +1205,8 @@ static void hud_oem_handle_event(int vmost_fd, const HudOemEvent *ev) {
                         send_hud_set_vis(g_hud.dev, g_hud.frame_id, 0);
                         vmostMostPacketizerFlush(g_hud.dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_TERMINAL_INTERFACE, 0);
                         pump_until(vmost_fd, 20, NULL);
+                    } else {
+                        hud_hide_stale_children_on_shared_yield(vmost_fd, now_ms());
                     }
                     g_hud.need_full_restore = 1;
                     g_hud.oem_wait_ack = 0;
@@ -1159,6 +1220,7 @@ static void hud_oem_handle_event(int vmost_fd, const HudOemEvent *ev) {
                            (unsigned)ev->obj_inst);
                 event_log("[HUD_OEM_CLEAR] apnl6 0x0204 inst=0x%04x vis=0 -> OEM clear; waiting HW ack",
                           (unsigned)ev->obj_inst);
+                memset(g_hud.oem_child_write_ms, 0, sizeof(g_hud.oem_child_write_ms));
                 if (g_hud.open) {
                     hud_wait_oem_ack(now_ms(), HUD_FUNC_SET_VISIBILITY, ev->obj_inst);
                 }
@@ -1198,6 +1260,8 @@ static void hud_oem_handle_event(int vmost_fd, const HudOemEvent *ev) {
                     send_hud_set_vis(g_hud.dev, g_hud.frame_id, 0);
                     vmostMostPacketizerFlush(g_hud.dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_TERMINAL_INTERFACE, 0);
                     pump_until(vmost_fd, 20, NULL);
+                } else {
+                    hud_hide_stale_children_on_shared_yield(vmost_fd, now_ms());
                 }
                 g_hud.need_full_restore = 1;
                 g_hud.oem_wait_ack = 0;
@@ -1208,6 +1272,7 @@ static void hud_oem_handle_event(int vmost_fd, const HudOemEvent *ev) {
                        (unsigned)ev->obj_inst, (unsigned)ev->extra_inst);
             event_log("[HUD_OEM_CLEAR] apnl6 0x020e off=0x%04x on=0x%04x -> OEM clear; waiting HW ack",
                       (unsigned)ev->obj_inst, (unsigned)ev->extra_inst);
+            memset(g_hud.oem_child_write_ms, 0, sizeof(g_hud.oem_child_write_ms));
             if (g_hud.open) {
                 hud_wait_oem_ack(now_ms(), HUD_FUNC_SWITCH_VISIBILITY, ev->obj_inst);
             }
@@ -1220,6 +1285,13 @@ static void hud_oem_handle_event(int vmost_fd, const HudOemEvent *ev) {
             hud_wait_oem_ack(now_ms(), HUD_FUNC_SWITCH_VISIBILITY, ev->obj_inst);
         }
     } else if (ev->kind == HUD_OEM_EV_CHILD_TOUCH) {
+        if (g_hud.open && (ev->func_id == HUD_FUNC_TEXTAREA_SET_TEXT ||
+                           ev->func_id == HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS)) {
+            int slot = our_inst_slot(ev->obj_inst);
+            if (slot > 0 && slot < H_MAX) {
+                g_hud.oem_child_write_ms[slot] = now_ms();
+            }
+        }
         if (!was_active && !hud_oem_is_active() && g_hud.open &&
             is_our_inst(ev->obj_inst) && ev->obj_inst != g_hud.frame_id) {
             bridge_log("[HUD_OEM_CHILD_TOUCH] apnl6 func=0x%04x inst=0x%04x -> waiting HW ack",
@@ -1227,6 +1299,21 @@ static void hud_oem_handle_event(int vmost_fd, const HudOemEvent *ev) {
             event_log("[HUD_OEM_CHILD_TOUCH] apnl6 func=0x%04x inst=0x%04x -> waiting HW ack",
                       (unsigned)ev->func_id, (unsigned)ev->obj_inst);
             hud_wait_oem_ack(now_ms(), ev->func_id, ev->obj_inst);
+        }
+    } else if (ev->kind == HUD_OEM_EV_HW_ACK) {
+        if (g_hud.open && g_hud.oem_wait_ack && !hud_oem_is_active() &&
+            ev->func_id == g_hud.oem_wait_func &&
+            (ev->obj_inst == 0 || ev->obj_inst == g_hud.oem_wait_inst)) {
+            uint64_t tnow = now_ms();
+            g_hud.oem_wait_ack = 0;
+            g_hud.oem_wait_deadline_ms = 0;
+            hud_schedule_coalesced_restore(tnow, HUD_OEM_ACK_COALESCE_MS);
+            bridge_log("[HUD_OEM_ACK] apnl6 rx func=0x%04x inst=0x%04x op=0x%02x -> restore in %llums",
+                       (unsigned)ev->func_id, (unsigned)ev->obj_inst, (unsigned)ev->op_type,
+                       (unsigned long long)HUD_OEM_ACK_COALESCE_MS);
+            event_log("[HUD_OEM_ACK] apnl6 rx func=0x%04x inst=0x%04x op=0x%02x -> restore in %llums",
+                      (unsigned)ev->func_id, (unsigned)ev->obj_inst, (unsigned)ev->op_type,
+                      (unsigned long long)HUD_OEM_ACK_COALESCE_MS);
         }
     } else if (ev->kind == HUD_OEM_EV_CREATE) {
         bridge_log("[HUD_OEM_CREATE] apnl6 0x0200 handle=0x%04x type=0x%02x",
@@ -1378,7 +1465,7 @@ int main(int argc, char **argv) {
             close_log_sockets();
             return 1;
         }
-        bridge_log("Listening on %s (v=0.14.9, ascii=%d, oem_obs=%s, log_stream=%s)",
+        bridge_log("Listening on %s (v=0.14.11, ascii=%d, oem_obs=%s, log_stream=%s)",
                    CARPLAY_RGD_SOCK_PATH, g_force_ascii,
                    (g_oem.obs_fd >= 0) ? HUD_OEM_OBS_SOCK_PATH : "off",
                    (g_log_stream_listen_fd >= 0) ? HUD_LOG_STREAM_SOCK_PATH : "off");

@@ -316,10 +316,13 @@ static void on_stream_sig(int sig) {
 static int run_stream_logs(void) {
     signal(SIGINT, on_stream_sig);
     signal(SIGTERM, on_stream_sig);
+    signal(SIGHUP, on_stream_sig);
     signal(SIGPIPE, SIG_IGN);
+    pid_t orig_ppid = getppid();
 
     int fd = -1;
     for (int attempt = 0; attempt < 25 && !g_stream_stop; attempt++) {
+        if (orig_ppid > 1 && getppid() != orig_ppid) return 0;
         fd = socket(AF_UNIX, SOCK_STREAM, 0);
         if (fd < 0) {
             perror("socket");
@@ -343,14 +346,19 @@ static int run_stream_logs(void) {
 
     char buf[4096];
     while (!g_stream_stop) {
-        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-        int rc = poll(&pfd, 1, 1000);
+        if (orig_ppid > 1 && getppid() != orig_ppid) break;
+        struct pollfd pfds[2] = {
+            { .fd = fd, .events = POLLIN, .revents = 0 },
+            { .fd = STDOUT_FILENO, .events = 0, .revents = 0 }
+        };
+        int rc = poll(pfds, 2, 1000);
         if (rc < 0) {
             if (errno == EINTR) continue;
             break;
         }
         if (rc == 0) continue;
-        if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
+        if (pfds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             ssize_t n = read(fd, buf, sizeof(buf));
             if (n <= 0) break;
             if (fwrite(buf, 1, (size_t)n, stdout) != (size_t)n) break;
