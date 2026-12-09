@@ -205,9 +205,44 @@ export RUNTIME_LIB=/path/to/entrynav2/usr/local/lib
 
 ---
 
-## 7. Head-Unit Deployment
+## 7. Head-Unit Deployment (Prebuilt Package / Manual Setup)
 
-> **Safety Rule**: **Never power off the ignition while `/` is mounted read-write (`rw`).** Validate with the RAM-only setup first.
+> **Safety Rule**: **Never power off the ignition while `/` is mounted read-write (`rw`).** Always validate with the RAM-only trial first before installing persistently.
+
+### Quick Install: Prebuilt Release Package (No Compilation Required)
+
+End users on a matching head unit can download **`mini-carplay-hud-v0.14.11-entrynav2-armhf.tar.gz`** directly from **[GitHub Releases](https://github.com/cerary/mini-entrynav2-carplay-hud/releases/latest)** (contains the 4 stripped ARMv7 binaries, systemd unit templates, and `try-ram.sh` / `install.sh` / `uninstall.sh` scripts; zero proprietary OEM libraries).
+
+> **⚠️ Firmware Compatibility Note**: The prebuilt archive was compiled and car-verified on a **2021 MINI F56 JCW (EntryNav2 / firmware `202005181837` / optical MOST HUD `0x82/0x00`)**. **If your head unit firmware, hardware variant, or regional navigation version differs, test with `sh try-ram.sh` first or build from source (Section 6) against your own head unit's `/usr/local/lib/`.** Both scripts run an on-unit dynamic linker pre-check and abort cleanly before touching `/` if libraries do not match.
+
+**Prerequisites**: ENET cable connected to the vehicle OBD port with head-unit SSH enabled (`169.254.1.0`).
+
+```sh
+# 1. Copy the downloaded archive to /tmp on the head unit
+scp mini-carplay-hud-v0.14.11-entrynav2-armhf.tar.gz root@169.254.1.0:/tmp/
+
+# 2. SSH into the head unit and extract
+ssh root@169.254.1.0
+cd /tmp && tar -xzf mini-carplay-hud-v0.14.11-entrynav2-armhf.tar.gz
+cd /tmp/mini-carplay-hud
+
+# 3. [Recommended First] RAM-only trial (zero flash writes; reverts completely on reboot)
+sh try-ram.sh
+#    Start CarPlay navigation on your iPhone to confirm HUD rendering and OEM alert yielding
+
+# 4. Once verified on your car, install persistently (/opt/hud-port + guarded systemd units)
+sh install.sh
+
+# 5. Confirm '/' is back to 'ro' before rebooting
+grep ' / ' /proc/mounts
+reboot
+```
+
+- **Uninstall**: run `sh /tmp/mini-carplay-hud/uninstall.sh`, verify `/` is `ro`, then `reboot`.
+
+---
+
+### Manual Deployment (From-Source Reference)
 
 - **Option A: RAM-Only Testing (Reverts completely on reboot)**
 

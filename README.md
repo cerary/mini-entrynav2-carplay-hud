@@ -206,9 +206,44 @@ export RUNTIME_LIB=/path/to/entrynav2/usr/local/lib
 
 ---
 
-## 七、车机部署（先纯内存验证，确认无误再考虑持久化）
+## 七、车机部署（普通用户免编译直刷 / 手动部署）
 
-> **安全铁律**：**绝对不要在根分区 `/` 处于 `rw`（读写）状态时熄火断电！** 先用纯内存方案验证。
+> **安全铁律**：**绝对不要在根分区 `/` 处于 `rw`（读写）状态时熄火断电！** 无论哪种方式，**都务必先用纯内存模式试跑验证，确认本车兼容后再做持久化安装。**
+
+### 快速方式：下载 Release 免编译直刷包（普通用户推荐）
+
+不想配置 Zig 交叉编译环境的普通用户，可直接到 **[Releases 页面](https://github.com/cerary/mini-entrynav2-carplay-hud/releases/latest)** 下载预编译压缩包 **`mini-carplay-hud-v0.14.11-entrynav2-armhf.tar.gz`**（仅含 4 个已编译的 ARMv7 二进制、systemd 模板与一键脚本 `try-ram.sh` / `install.sh` / `uninstall.sh`，不含任何原厂闭源库）。
+
+> **⚠️ 版本兼容性提示**：Release 免编译直刷包基于 **2021 MINI F56 JCW（EntryNav2 / 固件 `202005181837` / 光学 MOST HUD `0x82/0x00`）** 编译并实车验证。**如果你的车机版本、固件或地区版本不同，强烈建议先执行 `sh try-ram.sh` 内存无痕试跑，或采用第六节「交叉编译」方式用你自己车机的 `/usr/local/lib/` 自行编译。** 脚本内置动态链接库预检，不兼容会自动中止且不改动系统分区。
+
+**前置条件**：电脑通过 ENET 线连接车机 OBD 口，且车机已开启 SSH（默认 IP `169.254.1.0`）。
+
+```sh
+# 1. 在电脑终端将下载好的直刷包传到车机 /tmp
+scp mini-carplay-hud-v0.14.11-entrynav2-armhf.tar.gz root@169.254.1.0:/tmp/
+
+# 2. SSH 登录车机并解压
+ssh root@169.254.1.0
+cd /tmp && tar -xzf mini-carplay-hud-v0.14.11-entrynav2-armhf.tar.gz
+cd /tmp/mini-carplay-hud
+
+# 3. 【强烈推荐先做】纯内存无痕试跑（不改动只读分区，熄火/重启即恢复原厂）
+sh try-ram.sh
+#    此时在 iPhone CarPlay 里发起导航，确认挡风玻璃 HUD 显示与原厂预警避让均正常
+
+# 4. 确认本车兼容后，执行持久化安装（写入 /opt/hud-port 与 /etc/systemd/system，自带 3 次异常回退保护）
+sh install.sh
+
+# 5. 务必确认根分区已恢复只读（ro）后再重启车机生效
+grep ' / ' /proc/mounts
+reboot
+```
+
+- **一键卸载恢复原厂**：运行 `sh /tmp/mini-carplay-hud/uninstall.sh`，确认 `/` 回到 `ro` 后 `reboot`。
+
+---
+
+### 手动方式（自行编译后部署参考）
 
 - **方案 A：纯内存临时测试（熄火/重启即恢复原厂）**
 
