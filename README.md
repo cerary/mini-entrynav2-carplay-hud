@@ -4,6 +4,8 @@
 
 > **如果这个项目对你有帮助或启发，欢迎点击右上角点个 Star ⭐ 支持一下！**
 >
+> **姊妹项目**：如果你还想在 MINI F56 中控圆屏上原生显示 26+ 项车辆实时运动数据（水温/油温/G 值/扭矩功率/油耗/0–100 计时/方向盘转角，免 OBD 盒子），欢迎查看 **[MINI EntryNav2 JCW 全景运动仪表（`MINI-EntryNav2-JCW-Gauge`）](https://github.com/cerary/MINI-EntryNav2-JCW-Gauge)** —— 两套插件已同车联调长期稳定共存。
+>
 > **原创声明与非商业许可**：本项目全部纯 C 核心代码均由作者独立抓包分析与从零编写，仅允许个人学习、技术研究与非商业自用，**严禁用于任何商业用途**（详情见文末与 [LICENSE](LICENSE)）。
 
 将 iPhone **CarPlay 实时导航引导（矢量转向/环岛/终点图标、出口角度与岔路、距离/单位、中文/英文路名、车道引导）** 实时投射到 **MINI F 系列 EntryNav2** 主机的原厂光学风挡抬头显示（MOST `FBlock 0x82 / Inst 0x00` `HUDTerminal`）。

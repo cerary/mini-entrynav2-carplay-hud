@@ -4,6 +4,8 @@
 
 > **If this project helped or inspired you, please consider giving it a Star ⭐!**
 >
+> **Sister Project**: Want a native concentric sport instrument cluster on the MINI F56 circular center display (26+ live CDS telemetry metrics including coolant/oil temps, G-force, torque/power, fuel/trip, 0–100 timer & steering angle — no OBD dongle)? Check out **[MINI EntryNav2 JCW Panoramic Sport Gauge (`MINI-EntryNav2-JCW-Gauge`)](https://github.com/cerary/MINI-EntryNav2-JCW-Gauge)** — co-tested long-term alongside this HUD bridge on the same vehicle.
+>
 > **Original Work & Noncommercial License**: All pure-C core code in this repository is 100% original work written from scratch via real-vehicle captures and protocol analysis. Permitted for personal learning, research, and noncommercial use only — **commercial use is strictly prohibited** (see [LICENSE](LICENSE)).
 
 Real-time **iPhone CarPlay Route Guidance** (vector turn/roundabout/destination icons, exit angles & junction branches, distance/units, UTF-16BE street names, and lane guidance) rendered onto the factory windshield Head-Up Display of **MINI F-series EntryNav2** head units over MOST `FBlock 0x82 / Inst 0x00` (`HUDTerminal`).
