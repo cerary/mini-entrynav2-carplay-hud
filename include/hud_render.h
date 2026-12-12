@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "hud_config.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -152,11 +153,25 @@ void hud_render_build_frame(const RgdState *st, uint64_t now_ms,
                             uint16_t lane_w, uint16_t lane_h,
                             HudRenderFrame *out);
 
+/* Build complete OEM HUD frame honoring runtime HudConfig (NULL = defaults). */
+void hud_render_build_frame_ex(const RgdState *st, uint64_t now_ms,
+                               uint16_t icon_w, uint16_t icon_h,
+                               uint16_t lane_w, uint16_t lane_h,
+                               const HudConfig *cfg,
+                               HudRenderFrame *out);
+
 /* Build a standalone test frame showing turn arrow + 4-lane guidance + street name. */
 void hud_render_build_test_frame(uint16_t icon_w, uint16_t icon_h,
                                  uint16_t lane_w, uint16_t lane_h,
                                  const char *street_text,
                                  HudRenderFrame *out);
+
+/* Build a standalone test frame honoring runtime HudConfig (NULL = defaults). */
+void hud_render_build_test_frame_ex(uint16_t icon_w, uint16_t icon_h,
+                                    uint16_t lane_w, uint16_t lane_h,
+                                    const char *street_text,
+                                    const HudConfig *cfg,
+                                    HudRenderFrame *out);
 
 /* Encode UTF-8 string into MOST String wire format:
  *   - Pure ASCII (or force_ascii): [0x01][8-bit bytes][0x00]

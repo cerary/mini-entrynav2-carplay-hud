@@ -21,11 +21,13 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "hud_config.h"
 #include "hud_oem_obs.h"
 #include "hud_render.h"
 #include "iap2_rgd.h"
 #include "vmost_api.h"
 
+#define HUD_BRIDGE_VERSION             "0.15.1"
 #define HUD_LOG_RING_CAP               (64 * 1024)
 #define HUD_LOG_MAX_CLIENTS            4
 #define HUD_OEM_ACK_COALESCE_MS         60ULL   /* coalesce burst acks after OEM clear */
@@ -53,6 +55,21 @@ static volatile sig_atomic_t g_term_sig = 0;
 static const char * volatile g_stage = "init";
 static int g_force_ascii = 0;
 static int g_mhp_flush_logs = 0;
+static HudConfig g_cfg = { 1, 1, 1, 1, 1, 0, HUD_LAYOUT_COMPOSITE, 4, 3, 1 };
+static int g_cfg_cli_ascii = 0;
+static const char *g_config_path = HUD_CONFIG_PATH_DEFAULT;
+static int g_ctl_listen_fd = -1;
+static uint64_t g_preview_until_ms = 0;
+static int g_preview_was_active = 0;
+static int g_ctl_reset_req = 0;
+static volatile uint16_t g_hud_c01_mask = 0;
+static volatile int g_hud_c01_valid = 0;
+static uint8_t  g_stat_rs = 0;
+static uint16_t g_stat_man_cnt = 0;
+static uint32_t g_stat_rx5201 = 0;
+static uint32_t g_stat_rx5202 = 0;
+static uint32_t g_stat_rx5204 = 0;
+static char     g_stat_source[32] = "";
 
 static char   g_log_ring[HUD_LOG_RING_CAP];
 static size_t g_log_ring_head = 0;
@@ -128,7 +145,7 @@ typedef struct {
 static HudOemState g_oem = { { 0 }, 0, 0, -1, 0 };
 
 static int hud_oem_is_active(void) {
-    return g_oem.active_count > 0;
+    return g_cfg.oem_yield && g_oem.active_count > 0;
 }
 
 static int hud_oem_find_active(uint16_t inst) {
@@ -528,6 +545,14 @@ static void on_most_msg(const VMost_Msg_t *msg, void *user_data) {
             event_log("[HUD_RX] SET_VIS inst=0x%02x op=0x%02x dev=0x%04x len=%u data=%s",
                       (unsigned)msg->inst_id, (unsigned)msg->op_type,
                       (unsigned)msg->dev_addr, (unsigned)msg->data_len, hex);
+            return;
+        }
+        if (msg->func_id == HUD_FUNC_HUD_SELECTION &&
+            (msg->op_type == VMOST_OP_STATUS || msg->op_type == 0x0D) &&
+            msg->data && msg->data_len >= 2) {
+            g_hud_c01_mask = get_be16(msg->data);
+            g_hud_c01_valid = 1;
+            bridge_log("[HUD_RX] CHUDSelection 0x0C01 = 0x%04x", (unsigned)g_hud_c01_mask);
             return;
         }
         if (msg->func_id == HUD_FUNC_IMAGE_GET_SIZE &&
@@ -959,10 +984,13 @@ static int hud_session_open(int vmost_fd, uint16_t dev_override) {
     if (g_hud.lane1_id) {
         send_hud_u16(dev, HUD_FUNC_IMAGE_GET_SIZE, VMOST_OP_START_RES_ACK, g_hud.lane1_id);
     }
+    if (!g_hud_c01_valid) {
+        send_msg_type(dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_HUD_SELECTION, VMOST_OP_GET, 0, NULL, 0);
+    }
 
-    send_hud_set_vis(dev, g_hud.dist_id, 1);
-    send_hud_set_vis(dev, g_hud.unit_id, 1);
-    send_hud_set_vis(dev, g_hud.street_id, 1);
+    send_hud_set_vis(dev, g_hud.dist_id, g_cfg.show_distance ? 1 : 0);
+    send_hud_set_vis(dev, g_hud.unit_id, g_cfg.show_distance ? 1 : 0);
+    send_hud_set_vis(dev, g_hud.street_id, g_cfg.show_street ? 1 : 0);
     send_hud_set_vis(dev, g_hud.icon1_id, 0);
     if (g_hud.icon2_id) send_hud_set_vis(dev, g_hud.icon2_id, 0);
     if (g_hud.lane1_id) send_hud_set_vis(dev, g_hud.lane1_id, 0);
@@ -1066,9 +1094,9 @@ static void hud_session_render_frame(int vmost_fd, const HudRenderFrame *frame, 
      * (never on 1Hz distance-only ticks). Self-heals if anything externally hid TopFrame. */
     if (g_hud.last_hash == 0 || force_full || icon_changed || street_changed) {
         send_hud_set_vis(dev, g_hud.frame_id, 1);
-        send_hud_set_vis(dev, g_hud.dist_id, 1);
-        send_hud_set_vis(dev, g_hud.unit_id, 1);
-        send_hud_set_vis(dev, g_hud.street_id, 1);
+        send_hud_set_vis(dev, g_hud.dist_id, g_cfg.show_distance ? 1 : 0);
+        send_hud_set_vis(dev, g_hud.unit_id, g_cfg.show_distance ? 1 : 0);
+        send_hud_set_vis(dev, g_hud.street_id, g_cfg.show_street ? 1 : 0);
         if (g_hud.icon_front) send_hud_set_vis(dev, g_hud.icon_front, 1);
         if (g_hud.lane_was_visible && g_hud.lane_front) {
             send_hud_set_vis(dev, g_hud.lane_front, 1);
@@ -1419,11 +1447,206 @@ static uint64_t hud_bridge_tick_active(int vmost_fd, const HudRenderFrame *frame
     return tnow;
 }
 
+static int hud_config_load_readonly(const char *path) {
+    hud_config_set_defaults(&g_cfg);
+    int loaded = 0;
+    if (path && path[0]) {
+        int fd = open(path, O_RDONLY);
+        if (fd >= 0) {
+            char buf[1024];
+            ssize_t n = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            if (n > 0) {
+                buf[n] = '\0';
+                loaded = hud_config_parse_text(&g_cfg, buf);
+            }
+        }
+    }
+    if (g_cfg_cli_ascii) g_cfg.force_ascii = 1;
+    hud_config_sanitize(&g_cfg);
+    g_force_ascii = g_cfg.force_ascii;
+    return loaded;
+}
+
+static void hud_ctl_format_status(char *out, size_t cap, uint64_t tnow) {
+    if (!out || cap == 0) return;
+    int preview_sec = 0;
+    if (g_preview_until_ms != 0 && tnow < g_preview_until_ms) {
+        preview_sec = (int)((g_preview_until_ms - tnow + 999ULL) / 1000ULL);
+    }
+    uint16_t dev = g_hud.dev ? g_hud.dev : (g_discovered_hud_dev ? g_discovered_hud_dev : 0);
+    int n = snprintf(out, cap,
+                     "OK ver=%s enabled=%u hud_open=%d dev=0x%04x "
+                     "oem_active=%d oem_seen=%d oem_rx=%u "
+                     "rs=%u man_cnt=%u rx5201=%u rx5202=%u rx5204=%u "
+                     "err_streak=%d preview=%d c01_ok=%d c01=0x%04x "
+                     "show_lanes=%u show_street=%u show_distance=%u "
+                     "oem_yield=%u force_ascii=%u layout_mode=%u "
+                     "primary_color=%u dim_color=%u arc_poly_compat=%u\n",
+                     HUD_BRIDGE_VERSION,
+                     (unsigned)g_cfg.enabled,
+                     g_hud.open ? 1 : 0,
+                     (unsigned)dev,
+                     hud_oem_is_active() ? 1 : 0,
+                     g_oem.ever_seen ? 1 : 0,
+                     (unsigned)g_oem.rx_events,
+                     (unsigned)g_stat_rs,
+                     (unsigned)g_stat_man_cnt,
+                     (unsigned)g_stat_rx5201,
+                     (unsigned)g_stat_rx5202,
+                     (unsigned)g_stat_rx5204,
+                     (int)g_hud_err_streak,
+                     preview_sec,
+                     g_hud_c01_valid ? 1 : 0,
+                     (unsigned)g_hud_c01_mask,
+                     (unsigned)g_cfg.show_lanes,
+                     (unsigned)g_cfg.show_street,
+                     (unsigned)g_cfg.show_distance,
+                     (unsigned)g_cfg.oem_yield,
+                     (unsigned)g_cfg.force_ascii,
+                     (unsigned)g_cfg.layout_mode,
+                     (unsigned)g_cfg.primary_color,
+                     (unsigned)g_cfg.dim_color,
+                     (unsigned)g_cfg.arc_poly_compat);
+    if (n < 0) out[0] = '\0';
+}
+
+static void hud_ctl_mark_config_dirty(void) {
+    g_force_ascii = g_cfg.force_ascii;
+    if (g_hud.open) {
+        g_hud.last_hash = 0;
+        g_hud.last_icon_hash = 0;
+        g_hud.last_lane_hash = 0;
+        g_hud.need_full_restore = 1;
+        g_hud.restore_at_ms = 0;
+    }
+}
+
+static int hud_ctl_handle_line(const char *req, char *resp, size_t resp_cap, uint64_t tnow) {
+    if (!req || !resp || resp_cap == 0) return -1;
+    while (*req == ' ' || *req == '\t') req++;
+
+    if (strncmp(req, "GET_STATUS", 10) == 0 &&
+        (req[10] == '\0' || req[10] == '\n' || req[10] == '\r' || req[10] == ' ')) {
+        hud_ctl_format_status(resp, resp_cap, tnow);
+        return 0;
+    }
+    if (strncmp(req, "SET", 3) == 0 && (req[3] == ' ' || req[3] == '\t')) {
+        const char *args = req + 4;
+        int n_applied = hud_config_parse_text(&g_cfg, args);
+        if (n_applied > 0) {
+            hud_ctl_mark_config_dirty();
+            bridge_log("[CTL] SET (%d keys): en=%u lanes=%u st=%u dist=%u yield=%u ascii=%u lay=%u pri=%u dim=%u arc=%u",
+                       n_applied, (unsigned)g_cfg.enabled, (unsigned)g_cfg.show_lanes,
+                       (unsigned)g_cfg.show_street, (unsigned)g_cfg.show_distance,
+                       (unsigned)g_cfg.oem_yield, (unsigned)g_cfg.force_ascii,
+                       (unsigned)g_cfg.layout_mode, (unsigned)g_cfg.primary_color,
+                       (unsigned)g_cfg.dim_color, (unsigned)g_cfg.arc_poly_compat);
+            event_log("[CTL] SET en=%u lanes=%u st=%u dist=%u yield=%u lay=%u pri=%u dim=%u",
+                      (unsigned)g_cfg.enabled, (unsigned)g_cfg.show_lanes,
+                      (unsigned)g_cfg.show_street, (unsigned)g_cfg.show_distance,
+                      (unsigned)g_cfg.oem_yield, (unsigned)g_cfg.layout_mode,
+                      (unsigned)g_cfg.primary_color, (unsigned)g_cfg.dim_color);
+        }
+        hud_ctl_format_status(resp, resp_cap, tnow);
+        return 0;
+    }
+    if (strncmp(req, "PREVIEW_STOP", 12) == 0) {
+        g_preview_until_ms = 0;
+        hud_ctl_mark_config_dirty();
+        hud_ctl_format_status(resp, resp_cap, tnow);
+        return 0;
+    }
+    if (strncmp(req, "PREVIEW", 7) == 0 &&
+        (req[7] == '\0' || req[7] == '\n' || req[7] == '\r' || req[7] == ' ')) {
+        int sec = 5;
+        if (req[7] == ' ') {
+            long parsed = strtol(req + 8, NULL, 10);
+            if (parsed >= 1 && parsed <= 15) sec = (int)parsed;
+        }
+        g_preview_until_ms = tnow + (uint64_t)sec * 1000ULL;
+        g_factory_busy_until_ms = 0;
+        hud_ctl_mark_config_dirty();
+        bridge_log("[CTL] PREVIEW %ds (lay=%u pri=%u dim=%u)",
+                   sec, (unsigned)g_cfg.layout_mode, (unsigned)g_cfg.primary_color,
+                   (unsigned)g_cfg.dim_color);
+        event_log("[CTL] PREVIEW %ds", sec);
+        hud_ctl_format_status(resp, resp_cap, tnow);
+        return 0;
+    }
+    if (strncmp(req, "RESET_HUD", 9) == 0) {
+        g_ctl_reset_req = 1;
+        g_factory_busy_until_ms = 0;
+        bridge_log("[CTL] RESET_HUD requested");
+        event_log("[CTL] RESET_HUD requested");
+        hud_ctl_format_status(resp, resp_cap, tnow);
+        return 0;
+    }
+    if (strncmp(req, "RESET_DEFAULTS", 14) == 0) {
+        hud_config_set_defaults(&g_cfg);
+        if (g_cfg_cli_ascii) g_cfg.force_ascii = 1;
+        hud_ctl_mark_config_dirty();
+        bridge_log("[CTL] RESET_DEFAULTS");
+        event_log("[CTL] RESET_DEFAULTS");
+        hud_ctl_format_status(resp, resp_cap, tnow);
+        return 0;
+    }
+    snprintf(resp, resp_cap, "ERR unknown_cmd\n");
+    return -1;
+}
+
+static void bind_ctl_socket(void) {
+    g_ctl_listen_fd = bind_unix_sock(HUD_CTL_SOCK_PATH, SOCK_STREAM, 1);
+}
+
+static void close_ctl_socket(void) {
+    if (g_ctl_listen_fd >= 0) {
+        close(g_ctl_listen_fd);
+        g_ctl_listen_fd = -1;
+        unlink(HUD_CTL_SOCK_PATH);
+    }
+}
+
+static void ctl_accept_and_serve(uint64_t tnow) {
+    if (g_ctl_listen_fd < 0) return;
+    for (int i = 0; i < 8; i++) {
+        int cfd = accept(g_ctl_listen_fd, NULL, NULL);
+        if (cfd < 0) break;
+        int flags = fcntl(cfd, F_GETFL, 0);
+        if (flags >= 0) fcntl(cfd, F_SETFL, flags | O_NONBLOCK);
+
+        char req[512];
+        size_t used = 0;
+        struct pollfd pfd;
+        pfd.fd = cfd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        if (poll(&pfd, 1, 25) > 0 && (pfd.revents & POLLIN)) {
+            while (used + 1 < sizeof(req)) {
+                ssize_t n = recv(cfd, req + used, sizeof(req) - 1 - used, MSG_DONTWAIT);
+                if (n <= 0) break;
+                used += (size_t)n;
+                if (memchr(req, '\n', used) != NULL) break;
+            }
+        }
+        req[used] = '\0';
+        if (used > 0) {
+            char resp[768];
+            hud_ctl_handle_line(req, resp, sizeof(resp), tnow);
+            size_t rlen = strlen(resp);
+            if (rlen > 0) {
+                (void)send(cfd, resp, rlen, MSG_NOSIGNAL | MSG_DONTWAIT);
+            }
+        }
+        close(cfd);
+    }
+}
+
 #ifndef HUD_BRIDGE_HOST_TEST
 static void print_usage(const char *prog) {
     printf("Usage:\n"
-           "  %s [--dev 0x0101] [--ascii]\n"
-           "  %s --test-lanes [--dev 0x0101] [--ascii] [street_text]\n",
+           "  %s [--dev 0x0101] [--ascii] [--config /path/to/hud.conf]\n"
+           "  %s --test-lanes [--dev 0x0101] [--ascii] [--config /path/to/hud.conf] [street_text]\n",
            prog, prog);
 }
 
@@ -1451,7 +1674,10 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--dev") == 0 && i + 1 < argc) {
             dev_override = (uint16_t)strtoul(argv[++i], NULL, 16);
         } else if (strcmp(argv[i], "--ascii") == 0) {
+            g_cfg_cli_ascii = 1;
             g_force_ascii = 1;
+        } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+            g_config_path = argv[++i];
         } else if (strcmp(argv[i], "--test-lanes") == 0) {
             test_lanes = 1;
             if (i + 1 < argc && argv[i + 1][0] != '-') {
@@ -1463,6 +1689,8 @@ int main(int argc, char **argv) {
         }
     }
 
+    int cfg_loaded = hud_config_load_readonly(g_config_path);
+
     LogDefaultDomainSet("hud_bridge");
     LogSetDLTApplicationID("HUDB", "CarPlay HUD Bridge");
 
@@ -1470,15 +1698,21 @@ int main(int argc, char **argv) {
     if (!test_lanes) {
         bind_log_sockets();
         bind_oem_obs_socket();
+        bind_ctl_socket();
         sock_fd = bind_rgd_socket();
         if (sock_fd < 0) {
+            close_ctl_socket();
             close_oem_obs_socket();
             close_log_sockets();
             return 1;
         }
-        bridge_log("Listening on %s (v=0.14.11, ascii=%d, oem_obs=%s, log_stream=%s)",
-                   CARPLAY_RGD_SOCK_PATH, g_force_ascii,
+        bridge_log("Listening on %s (v=%s, cfg=%d en=%u lay=%u pri=%u dim=%u ascii=%d, oem_obs=%s, ctl=%s, log_stream=%s)",
+                   CARPLAY_RGD_SOCK_PATH, HUD_BRIDGE_VERSION, cfg_loaded,
+                   (unsigned)g_cfg.enabled, (unsigned)g_cfg.layout_mode,
+                   (unsigned)g_cfg.primary_color, (unsigned)g_cfg.dim_color,
+                   g_force_ascii,
                    (g_oem.obs_fd >= 0) ? HUD_OEM_OBS_SOCK_PATH : "off",
+                   (g_ctl_listen_fd >= 0) ? HUD_CTL_SOCK_PATH : "off",
                    (g_log_stream_listen_fd >= 0) ? HUD_LOG_STREAM_SOCK_PATH : "off");
     }
 
@@ -1489,6 +1723,7 @@ int main(int argc, char **argv) {
             close(sock_fd);
             unlink(CARPLAY_RGD_SOCK_PATH);
         }
+        close_ctl_socket();
         close_oem_obs_socket();
         close_log_sockets();
         return 1;
@@ -1503,7 +1738,7 @@ int main(int argc, char **argv) {
         }
         if (hud_session_open(vmost_fd, dev_override) == 0) {
             HudRenderFrame frame;
-            hud_render_build_test_frame(g_icon_w, g_icon_h, g_lane_w, g_lane_h, test_street, &frame);
+            hud_render_build_test_frame_ex(g_icon_w, g_icon_h, g_lane_w, g_lane_h, test_street, &g_cfg, &frame);
             bridge_log("Drawing test-lanes frame: icon_polys=%u lane_polys=%u street='%s'",
                        (unsigned)frame.icon_poly_count, (unsigned)frame.lane_poly_count, frame.street_text);
             hud_session_render_frame(vmost_fd, &frame, 1);
@@ -1528,9 +1763,9 @@ int main(int argc, char **argv) {
 
     int unexpected_exit = 0;
     while (g_running) {
-        struct pollfd pfds[5];
+        struct pollfd pfds[6];
         nfds_t nfds = 0;
-        int idx_rgd = -1, idx_vmost = -1, idx_oem = -1, idx_log_srv = -1, idx_log_in = -1;
+        int idx_rgd = -1, idx_vmost = -1, idx_oem = -1, idx_ctl = -1, idx_log_srv = -1, idx_log_in = -1;
 
         idx_rgd = (int)nfds;
         pfds[nfds].fd = sock_fd;
@@ -1548,6 +1783,13 @@ int main(int argc, char **argv) {
         if (g_oem.obs_fd >= 0) {
             idx_oem = (int)nfds;
             pfds[nfds].fd = g_oem.obs_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (g_ctl_listen_fd >= 0) {
+            idx_ctl = (int)nfds;
+            pfds[nfds].fd = g_ctl_listen_fd;
             pfds[nfds].events = POLLIN;
             pfds[nfds].revents = 0;
             nfds++;
@@ -1585,6 +1827,9 @@ int main(int argc, char **argv) {
         }
 
         uint64_t tnow = now_ms();
+        if (prc > 0 && idx_ctl >= 0 && (pfds[idx_ctl].revents & POLLIN)) {
+            ctl_accept_and_serve(tnow);
+        }
         int state_dirty = 0;
 
         if (prc > 0 && idx_rgd >= 0 && (pfds[idx_rgd].revents & POLLIN)) {
@@ -1602,6 +1847,14 @@ int main(int argc, char **argv) {
                     state_dirty = 1;
                 }
             }
+        }
+        g_stat_rs = st.route_state;
+        g_stat_man_cnt = st.man_count;
+        g_stat_rx5201 = rx5201_cnt;
+        g_stat_rx5202 = rx5202_cnt;
+        g_stat_rx5204 = rx5204_cnt;
+        if (st.source_name[0] != '\0') {
+            snprintf(g_stat_source, sizeof(g_stat_source), "%s", st.source_name);
         }
 
         if (state_dirty) {
@@ -1644,6 +1897,15 @@ int main(int argc, char **argv) {
             tnow = now_ms();
         }
 
+        if (g_ctl_reset_req) {
+            g_ctl_reset_req = 0;
+            next_retry_ms = 0;
+            g_factory_busy_until_ms = 0;
+            if (g_hud.open) {
+                hud_session_close(vmost_fd);
+            }
+        }
+
         if (g_hud_error_seen && g_hud.open) {
             bridge_log("HUD ErrorAck seen; yielding 5s in case factory nav took 0x82/0x00");
             g_hud_error_seen = 0;
@@ -1651,7 +1913,15 @@ int main(int argc, char **argv) {
             hud_session_close(vmost_fd);
         }
 
-        int should_show = rgd_state_should_show(&st, tnow);
+        int preview_active = (g_preview_until_ms != 0 && tnow < g_preview_until_ms);
+        if (g_preview_was_active && !preview_active) {
+            g_preview_until_ms = 0;
+            g_preview_was_active = 0;
+            hud_ctl_mark_config_dirty();
+        }
+
+        int nav_should_show = g_cfg.enabled && rgd_state_should_show(&st, tnow);
+        int should_show = preview_active || nav_should_show;
         if (should_show && tnow < g_factory_busy_until_ms) {
             should_show = 0;
         }
@@ -1664,31 +1934,41 @@ int main(int argc, char **argv) {
             }
             if (g_hud.open) {
                 HudRenderFrame frame;
-                hud_render_build_frame(&st, tnow, g_icon_w, g_icon_h, g_lane_w, g_lane_h, &frame);
-                if (frame.visible) {
-                    if (st.route_state != prev_ev_rs || st.man_current_idx != prev_ev_man_idx ||
-                        frame.man_type != prev_ev_type || frame.lane_visible != prev_ev_lane ||
-                        strcmp(frame.street_text, prev_ev_street) != 0) {
-                        event_log("FRAME rs=%u man=%u/%u type=%u ang=%d lane=%u(%u) dist='%s%s' street='%s' (len=%zu)",
-                                  (unsigned)st.route_state, (unsigned)st.man_current_idx, (unsigned)st.man_count,
-                                  (unsigned)frame.man_type, (int)frame.exit_angle,
-                                  (unsigned)frame.lane_visible, (unsigned)frame.icon_poly_count,
-                                  frame.dist_text, frame.unit_text, frame.street_text, strlen(frame.street_text));
-                        prev_ev_rs = st.route_state;
-                        prev_ev_man_idx = st.man_current_idx;
-                        prev_ev_type = frame.man_type;
-                        prev_ev_lane = frame.lane_visible;
-                        snprintf(prev_ev_street, sizeof(prev_ev_street), "%s", frame.street_text);
+                if (preview_active) {
+                    const char *pstreet = g_cfg.force_ascii ? "HUD Preview" : "CarPlay HUD 预览";
+                    hud_render_build_test_frame_ex(g_icon_w, g_icon_h, g_lane_w, g_lane_h,
+                                                   pstreet, &g_cfg, &frame);
+                    g_preview_was_active = 1;
+                    if (frame.visible) {
+                        tnow = hud_bridge_tick_active(vmost_fd, &frame, 0, tnow);
                     }
-                    tnow = hud_bridge_tick_active(vmost_fd, &frame, state_dirty, tnow);
+                } else {
+                    hud_render_build_frame_ex(&st, tnow, g_icon_w, g_icon_h, g_lane_w, g_lane_h, &g_cfg, &frame);
+                    if (frame.visible) {
+                        if (st.route_state != prev_ev_rs || st.man_current_idx != prev_ev_man_idx ||
+                            frame.man_type != prev_ev_type || frame.lane_visible != prev_ev_lane ||
+                            strcmp(frame.street_text, prev_ev_street) != 0) {
+                            event_log("FRAME rs=%u man=%u/%u type=%u ang=%d lane=%u(%u) dist='%s%s' street='%s' (len=%zu)",
+                                      (unsigned)st.route_state, (unsigned)st.man_current_idx, (unsigned)st.man_count,
+                                      (unsigned)frame.man_type, (int)frame.exit_angle,
+                                      (unsigned)frame.lane_visible, (unsigned)frame.icon_poly_count,
+                                      frame.dist_text, frame.unit_text, frame.street_text, strlen(frame.street_text));
+                            prev_ev_rs = st.route_state;
+                            prev_ev_man_idx = st.man_current_idx;
+                            prev_ev_type = frame.man_type;
+                            prev_ev_lane = frame.lane_visible;
+                            snprintf(prev_ev_street, sizeof(prev_ev_street), "%s", frame.street_text);
+                        }
+                        tnow = hud_bridge_tick_active(vmost_fd, &frame, state_dirty, tnow);
+                    }
                 }
             }
         } else if (g_hud.open) {
-            bridge_log("Guidance inactive (route_state=%u stopped=%u rx=(%u,%u,%u)); releasing HUD",
-                       (unsigned)st.route_state, (unsigned)st.stopped_explicit,
+            bridge_log("Guidance inactive (enabled=%u route_state=%u stopped=%u rx=(%u,%u,%u)); releasing HUD",
+                       (unsigned)g_cfg.enabled, (unsigned)st.route_state, (unsigned)st.stopped_explicit,
                        (unsigned)rx5201_cnt, (unsigned)rx5202_cnt, (unsigned)rx5204_cnt);
-            event_log("Guidance inactive (route_state=%u stopped=%u rx=(%u,%u,%u)); releasing HUD",
-                      (unsigned)st.route_state, (unsigned)st.stopped_explicit,
+            event_log("Guidance inactive (enabled=%u route_state=%u stopped=%u rx=(%u,%u,%u)); releasing HUD",
+                      (unsigned)g_cfg.enabled, (unsigned)st.route_state, (unsigned)st.stopped_explicit,
                       (unsigned)rx5201_cnt, (unsigned)rx5202_cnt, (unsigned)rx5204_cnt);
             hud_session_close(vmost_fd);
         }
@@ -1701,6 +1981,7 @@ int main(int argc, char **argv) {
     vmostDisconnect();
     close(sock_fd);
     unlink(CARPLAY_RGD_SOCK_PATH);
+    close_ctl_socket();
     close_oem_obs_socket();
     close_log_sockets();
     return unexpected_exit ? 1 : 0;

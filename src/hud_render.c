@@ -527,6 +527,18 @@ int rgd_state_should_show(const RgdState *st, uint64_t now_ms) {
     return 0;
 }
 
+/* ==================== Active Render Palette & Arc Compatibility ==================== */
+
+static uint8_t g_render_pri = HUD_COLOR_WHITE;
+static uint8_t g_render_dim = HUD_COLOR_DIM;
+static int     g_render_arc_compat = 1;
+
+static uint8_t resolve_render_color(uint8_t logical_color) {
+    if (logical_color == HUD_COLOR_WHITE) return g_render_pri;
+    if (logical_color == HUD_COLOR_DIM) return g_render_dim;
+    return logical_color;
+}
+
 /* ==================== Convex Polygon Helpers ==================== */
 
 static uint16_t clamp_u16(float v, uint16_t lo, uint16_t hi) {
@@ -536,10 +548,11 @@ static uint16_t clamp_u16(float v, uint16_t lo, uint16_t hi) {
     return (uint16_t)iv;
 }
 
-static void add_poly(HudPolygonCmd *arr, uint8_t *cnt,
-                     uint16_t w, uint16_t h,
-                     uint8_t color, uint8_t lw, uint8_t poly_mode,
-                     const float *xy, uint8_t npts) {
+static void add_poly_raw(HudPolygonCmd *arr, uint8_t *cnt,
+                         uint16_t w, uint16_t h,
+                         uint8_t color, uint8_t lw, uint8_t poly_mode,
+                         const float *xy, uint8_t npts) {
+    if (color == 0) return;
     if (*cnt >= HUD_MAX_POLYS || npts < 2 || npts > HUD_MAX_POLY_PTS) return;
     uint16_t max_x = (w > 2) ? (uint16_t)(w - 2) : 1;
     uint16_t max_y = (h > 2) ? (uint16_t)(h - 2) : 1;
@@ -575,6 +588,47 @@ static void add_poly(HudPolygonCmd *arr, uint8_t *cnt,
     (*cnt)++;
 }
 
+static void add_poly(HudPolygonCmd *arr, uint8_t *cnt,
+                     uint16_t w, uint16_t h,
+                     uint8_t color, uint8_t lw, uint8_t poly_mode,
+                     const float *xy, uint8_t npts) {
+    uint8_t actual = resolve_render_color(color);
+    if (actual == 0) return;
+    add_poly_raw(arr, cnt, w, h, actual, lw, poly_mode, xy, npts);
+}
+
+/* Polygon ribbon approximation for 0x021E arcs when color > 4 (avoids OEM firmware
+ * 0x021E >4 color clamping so arcs and straight stems share identical palette colors). */
+static void add_arc_ribbon_raw(HudPolygonCmd *arr, uint8_t *cnt,
+                               uint16_t w, uint16_t h,
+                               uint8_t color, uint8_t lw,
+                               float cx, float cy, float radius,
+                               float start_deg, float sweep_deg) {
+    float r_out = radius + (float)lw * 0.5f;
+    float r_in  = radius - (float)lw * 0.5f;
+    if (r_in < 0.5f) r_in = 0.5f;
+    /* Cap at 10 steps (<= 22 vertices) to stay within car-verified add_bezier_ribbon limit */
+    int steps = (int)lroundf(fabsf(sweep_deg) / 18.0f);
+    if (steps < 5) steps = 5;
+    if (steps > 10) steps = 10;
+
+    float pts[HUD_MAX_POLY_PTS * 2];
+    int n = 0;
+    for (int i = 0; i <= steps; i++) {
+        float a = (start_deg + sweep_deg * ((float)i / (float)steps)) * ((float)M_PI / 180.0f);
+        pts[n * 2]     = cx + cosf(a) * r_out;
+        pts[n * 2 + 1] = cy - sinf(a) * r_out;
+        n++;
+    }
+    for (int i = steps; i >= 0; i--) {
+        float a = (start_deg + sweep_deg * ((float)i / (float)steps)) * ((float)M_PI / 180.0f);
+        pts[n * 2]     = cx + cosf(a) * r_in;
+        pts[n * 2 + 1] = cy - sinf(a) * r_in;
+        n++;
+    }
+    add_poly_raw(arr, cnt, w, h, color, 1, HUD_POLY_FILL, pts, (uint8_t)n);
+}
+
 /* Convert screen angle (0=top/12:00, +90=right/3:00, 180=bottom/6:00, -90=left/9:00)
  * to MOST 0x021E angle (0.1 deg units, 0=3 o'clock/right, CCW: 900=top, 1800=left, 2700=bottom). */
 static uint32_t screen_deg_to_hud_01deg(float screen_deg) {
@@ -585,25 +639,61 @@ static uint32_t screen_deg_to_hud_01deg(float screen_deg) {
     return (uint32_t)v;
 }
 
-/* Emit native MOST 0x021E (ImageAddCircle / Kreisbogen) command */
+/* Emit native MOST 0x021E (ImageAddCircle / Kreisbogen) command, or polygon fallback
+ * when arc_poly_compat is active and the resolved palette color is > 4. */
 static void add_circle(HudPolygonCmd *arr, uint8_t *cnt,
                        uint16_t w, uint16_t h,
                        uint8_t color, uint8_t lw, uint8_t circle_type,
                        float cx, float cy, float radius,
                        uint32_t start_01deg, uint32_t end_01deg) {
     if (*cnt >= HUD_MAX_POLYS) return;
+    uint8_t actual = resolve_render_color(color);
+    if (actual == 0) return;
+    if (lw < 1) lw = 1;
+
+    if (g_render_arc_compat && actual > 4) {
+        if (circle_type == HUD_CIRCLE_FILLED) {
+            float pts[32];
+            int n = 16;
+            for (int i = 0; i < n; i++) {
+                float a = (float)i * (2.0f * (float)M_PI / (float)n);
+                pts[i * 2]     = cx + cosf(a) * radius;
+                pts[i * 2 + 1] = cy - sinf(a) * radius;
+            }
+            add_poly_raw(arr, cnt, w, h, actual, 1, HUD_POLY_FILL, pts, (uint8_t)n);
+            return;
+        }
+        if (circle_type == HUD_CIRCLE_FULL) {
+            /* Split full ring into two non-self-intersecting 180 deg filled ribbons */
+            add_arc_ribbon_raw(arr, cnt, w, h, actual, lw, cx, cy, radius, 0.0f, 180.0f);
+            add_arc_ribbon_raw(arr, cnt, w, h, actual, lw, cx, cy, radius, 180.0f, 180.0f);
+            return;
+        }
+        float s_deg = (float)(start_01deg % 3600u) * 0.1f;
+        float e_deg = (float)(end_01deg % 3600u) * 0.1f;
+        float sweep = e_deg - s_deg;
+        if (sweep <= 0.0f) sweep += 360.0f;
+        if (sweep > 200.0f) {
+            /* Split wide reflex arcs into two halves to keep ribbons strictly convex-friendly */
+            add_arc_ribbon_raw(arr, cnt, w, h, actual, lw, cx, cy, radius, s_deg, sweep * 0.5f);
+            add_arc_ribbon_raw(arr, cnt, w, h, actual, lw, cx, cy, radius, s_deg + sweep * 0.5f, sweep * 0.5f);
+        } else {
+            add_arc_ribbon_raw(arr, cnt, w, h, actual, lw, cx, cy, radius, s_deg, sweep);
+        }
+        return;
+    }
+
     uint16_t max_x = (w > 2) ? (uint16_t)(w - 2) : 1;
     uint16_t max_y = (h > 2) ? (uint16_t)(h - 2) : 1;
     uint16_t max_r = (w > h) ? w : h;
-    if (lw < 1) lw = 1;
 
     HudPolygonCmd *c = &arr[*cnt];
     memset(c, 0, sizeof(*c));
     c->kind = HUD_CMD_CIRCLE;
-    c->color = color;
+    c->color = actual;
     c->line_width = lw;
     c->fill_mode = 2; /* unused for 0x021E; keep inside factory {2,3} domain */
-    c->fill_color = color;
+    c->fill_color = actual;
     c->circle_type = circle_type;
     c->cx = clamp_u16(cx, 1, max_x);
     c->cy = clamp_u16(cy, 1, max_y);
@@ -992,8 +1082,12 @@ static void render_guiding_icon_box(const RgdManeuver *man, int is_arrived,
         if (man->type == 19) exit_deg = 180;
 
         /* 1. Dim background full ring via 0x021E (HUD_CIRCLE_FULL avoids 1-deg gap at 9 o'clock) */
+        /* Base roundabout ring: keep visible in HUD_COLOR_DIM even if dim_color==0 (hiding side stubs only) */
+        uint8_t saved_dim = g_render_dim;
+        if (g_render_dim == 0) g_render_dim = HUD_COLOR_DIM;
         add_circle(polys, cnt, w, h, HUD_COLOR_DIM, ring_dim_lw, HUD_CIRCLE_FULL,
                    X(cx), Y(cy), r * s, 0u, 3599u);
+        g_render_dim = saved_dim;
 
         /* 2. Proportional rounded-cap dimmed exit stubs */
         for (int i = 0; i < man->junction_angle_count; i++) {
@@ -1379,15 +1473,24 @@ static void render_lane_guidance_box(const RgdLaneEvent *le, uint16_t w, uint16_
     }
 }
 
-void hud_render_build_frame(const RgdState *st, uint64_t now_ms,
-                            uint16_t icon_w, uint16_t icon_h,
-                            uint16_t lane_w, uint16_t lane_h,
-                            HudRenderFrame *out) {
+void hud_render_build_frame_ex(const RgdState *st, uint64_t now_ms,
+                               uint16_t icon_w, uint16_t icon_h,
+                               uint16_t lane_w, uint16_t lane_h,
+                               const HudConfig *cfg_in,
+                               HudRenderFrame *out) {
+    HudConfig cfg;
+    if (cfg_in) {
+        cfg = *cfg_in;
+        hud_config_sanitize(&cfg);
+    } else {
+        hud_config_set_defaults(&cfg);
+    }
+
     memset(out, 0, sizeof(*out));
     if (!icon_w) icon_w = 120;
     if (!icon_h) icon_h = 72;
-    (void)lane_w;
-    (void)lane_h;
+    if (!lane_w) lane_w = 184;
+    if (!lane_h) lane_h = 17;
 
     if (!rgd_state_should_show(st, now_ms)) {
         out->visible = 0;
@@ -1395,8 +1498,14 @@ void hud_render_build_frame(const RgdState *st, uint64_t now_ms,
         return;
     }
 
+    g_render_pri = cfg.primary_color;
+    g_render_dim = cfg.dim_color;
+    g_render_arc_compat = cfg.arc_poly_compat ? 1 : 0;
+
     out->visible = 1;
-    format_distance(st, out->dist_text, sizeof(out->dist_text), out->unit_text, sizeof(out->unit_text));
+    if (cfg.show_distance) {
+        format_distance(st, out->dist_text, sizeof(out->dist_text), out->unit_text, sizeof(out->unit_text));
+    }
 
     const RgdManeuver *man = st->has_man_current ? find_maneuver(st, st->man_current_idx) : NULL;
     if (!man && st->man_count > 0 && st->route_state != 2) {
@@ -1410,32 +1519,35 @@ void hud_render_build_frame(const RgdState *st, uint64_t now_ms,
         man = NULL;
     }
 
-    const char *raw_street = "";
-    if (is_arrived_state || is_arrival_man) {
-        if (st->dest_name[0] != '\0') {
-            raw_street = st->dest_name;
-        } else if (man && man->desc[0] != '\0') {
-            raw_street = man->desc;
+    if (cfg.show_street) {
+        const char *raw_street = "";
+        if (is_arrived_state || is_arrival_man) {
+            if (st->dest_name[0] != '\0') {
+                raw_street = st->dest_name;
+            } else if (man && man->desc[0] != '\0') {
+                raw_street = man->desc;
+            } else if (man && man->after_road[0] != '\0') {
+                raw_street = man->after_road;
+            } else if (st->current_road[0] != '\0') {
+                raw_street = st->current_road;
+            }
         } else if (man && man->after_road[0] != '\0') {
             raw_street = man->after_road;
         } else if (st->current_road[0] != '\0') {
             raw_street = st->current_road;
+        } else if (man && man->desc[0] != '\0') {
+            raw_street = man->desc;
+        } else if (st->dest_name[0] != '\0') {
+            raw_street = st->dest_name;
         }
-    } else if (man && man->after_road[0] != '\0') {
-        raw_street = man->after_road;
-    } else if (st->current_road[0] != '\0') {
-        raw_street = st->current_road;
-    } else if (man && man->desc[0] != '\0') {
-        raw_street = man->desc;
-    } else if (st->dest_name[0] != '\0') {
-        raw_street = st->dest_name;
+        sanitize_street_text(out->street_text, sizeof(out->street_text), raw_street, 24);
     }
-    sanitize_street_text(out->street_text, sizeof(out->street_text), raw_street, 24);
     out->man_type = man ? man->type : 0;
     out->exit_angle = man ? man->exit_angle : 1000;
 
     const RgdLaneEvent *le = NULL;
-    if (!is_arrived_state) {
+    int want_lanes = cfg.show_lanes && (cfg.layout_mode != HUD_LAYOUT_MINIMAL);
+    if (want_lanes && !is_arrived_state) {
         if (st->lane_guidance_showing == 1 && st->has_lane_idx) {
             le = find_lane_event(st, st->lane_guidance_idx);
         } else if (!st->has_lane_showing) {
@@ -1449,7 +1561,16 @@ void hud_render_build_frame(const RgdState *st, uint64_t now_ms,
 
     out->icon_poly_count = 0;
     out->lane_poly_count = 0;
-    if (le && le->lane_count > 0 && icon_h >= 54) {
+    if (le && le->lane_count > 0 && cfg.layout_mode == HUD_LAYOUT_SPLIT) {
+        /* Split OEM layout: full-height maneuver arrow in 1.GuidingIcon + dedicated 1.LaneGuidance strip */
+        out->lane_visible = 1;
+        render_guiding_icon_box(man, is_arrived_state, icon_w, icon_h,
+                                0.0f, 0.0f, (float)icon_w, (float)icon_h,
+                                out->icon_polys, &out->icon_poly_count);
+        render_lane_guidance_box(le, lane_w, lane_h,
+                                 0.0f, 0.0f, (float)lane_w, (float)lane_h,
+                                 out->lane_polys, &out->lane_poly_count);
+    } else if (le && le->lane_count > 0 && icon_h >= 54) {
         /* Composite layout inside GuidingIcon (120x72):
          * - Top 27px aligned horizontally with Distance digits: enlarged LaneGuidance (~1.6x taller)
          * - Bottom 45px: scaled-down (~62.5%) & lowered maneuver arrow */
@@ -1467,6 +1588,10 @@ void hud_render_build_frame(const RgdState *st, uint64_t now_ms,
                                 0.0f, 0.0f, (float)icon_w, (float)icon_h,
                                 out->icon_polys, &out->icon_poly_count);
     }
+
+    g_render_pri = HUD_COLOR_WHITE;
+    g_render_dim = HUD_COLOR_DIM;
+    g_render_arc_compat = 1;
 
     uint32_t hi = 2166136261u;
     hi = fnv1a_update(hi, &out->icon_poly_count, 1);
@@ -1489,10 +1614,18 @@ void hud_render_build_frame(const RgdState *st, uint64_t now_ms,
     out->content_hash = h ? h : 1u;
 }
 
-void hud_render_build_test_frame(uint16_t icon_w, uint16_t icon_h,
-                                 uint16_t lane_w, uint16_t lane_h,
-                                 const char *street_text,
-                                 HudRenderFrame *out) {
+void hud_render_build_frame(const RgdState *st, uint64_t now_ms,
+                            uint16_t icon_w, uint16_t icon_h,
+                            uint16_t lane_w, uint16_t lane_h,
+                            HudRenderFrame *out) {
+    hud_render_build_frame_ex(st, now_ms, icon_w, icon_h, lane_w, lane_h, NULL, out);
+}
+
+void hud_render_build_test_frame_ex(uint16_t icon_w, uint16_t icon_h,
+                                    uint16_t lane_w, uint16_t lane_h,
+                                    const char *street_text,
+                                    const HudConfig *cfg,
+                                    HudRenderFrame *out) {
     RgdState st;
     rgd_state_init(&st);
     st.route_state = 1;
@@ -1538,7 +1671,14 @@ void hud_render_build_test_frame(uint16_t icon_w, uint16_t icon_h,
     le->lanes[3].angle_count = 1; le->lanes[3].angles[0] = 90;
     le->lanes[3].has_highlighted = 1; le->lanes[3].highlighted_angle = 90;
 
-    hud_render_build_frame(&st, 1000, icon_w, icon_h, lane_w, lane_h, out);
+    hud_render_build_frame_ex(&st, 1000, icon_w, icon_h, lane_w, lane_h, cfg, out);
+}
+
+void hud_render_build_test_frame(uint16_t icon_w, uint16_t icon_h,
+                                 uint16_t lane_w, uint16_t lane_h,
+                                 const char *street_text,
+                                 HudRenderFrame *out) {
+    hud_render_build_test_frame_ex(icon_w, icon_h, lane_w, lane_h, street_text, NULL, out);
 }
 
 static uint32_t utf8_next_cp(const uint8_t **p) {

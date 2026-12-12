@@ -750,6 +750,71 @@ int main(void) {
     assert((g_bus.vis0_mask & (1u << g_hud.street_id)) == 0);
     assert((g_bus.vis0_mask & (1u << g_hud.dist_id)) != 0);
 
+    /* Case 17: Control protocol (GET_STATUS, SET, PREVIEW, RESET_HUD, RESET_DEFAULTS) & oem_yield gate */
+    hud_config_set_defaults(&g_cfg);
+    g_preview_until_ms = 0;
+    g_ctl_reset_req = 0;
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(190000);
+    hud_bridge_tick_active(-1, &f1, 1, 190050);
+    assert(g_hud.last_hash == f1.content_hash);
+
+    char ctl_resp[768];
+    assert(hud_ctl_handle_line("GET_STATUS\n", ctl_resp, sizeof(ctl_resp), 190100) == 0);
+    assert(strstr(ctl_resp, "OK ver=0.15.1") != NULL);
+    assert(strstr(ctl_resp, "enabled=1") != NULL);
+    assert(strstr(ctl_resp, "primary_color=4") != NULL);
+
+    /* SET updates config, forces full restore, and reflects immediately in status */
+    assert(hud_ctl_handle_line("SET primary_color=6 layout_mode=1 show_street=0 oem_yield=0\n",
+                               ctl_resp, sizeof(ctl_resp), 190200) == 0);
+    assert(g_cfg.primary_color == 6);
+    assert(g_cfg.layout_mode == HUD_LAYOUT_SPLIT);
+    assert(g_cfg.show_street == 0);
+    assert(g_cfg.oem_yield == 0);
+    assert(g_hud.need_full_restore == 1);
+    assert(g_hud.last_hash == 0);
+    assert(strstr(ctl_resp, "primary_color=6") != NULL);
+    assert(strstr(ctl_resp, "layout_mode=1") != NULL);
+
+    /* With oem_yield=0, active OEM frame does not suppress CarPlay HUD; re-enabling oem_yield restores hold */
+    hud_oem_add_active(0x0002);
+    assert(hud_oem_is_active() == 0);
+    assert(hud_ctl_handle_line("SET oem_yield=1\n", ctl_resp, sizeof(ctl_resp), 190300) == 0);
+    assert(hud_oem_is_active() == 1);
+    hud_oem_remove_active(0x0002);
+
+    /* PREVIEW sets bounded deadline and reports remaining seconds */
+    assert(hud_ctl_handle_line("PREVIEW 5\n", ctl_resp, sizeof(ctl_resp), 191000) == 0);
+    assert(g_preview_until_ms == 196000);
+    assert(strstr(ctl_resp, "preview=5") != NULL);
+    assert(hud_ctl_handle_line("PREVIEW_STOP\n", ctl_resp, sizeof(ctl_resp), 192000) == 0);
+    assert(g_preview_until_ms == 0);
+
+    /* RESET_HUD and RESET_DEFAULTS */
+    assert(hud_ctl_handle_line("RESET_HUD\n", ctl_resp, sizeof(ctl_resp), 192100) == 0);
+    assert(g_ctl_reset_req == 1);
+    assert(hud_ctl_handle_line("RESET_DEFAULTS\n", ctl_resp, sizeof(ctl_resp), 192200) == 0);
+    assert(g_cfg.primary_color == 4 && g_cfg.layout_mode == HUD_LAYOUT_COMPOSITE && g_cfg.show_street == 1);
+    assert(hud_ctl_handle_line("BOGUS_CMD\n", ctl_resp, sizeof(ctl_resp), 192300) == -1);
+    assert(strncmp(ctl_resp, "ERR ", 4) == 0);
+
+    /* Case 18: 0x0C01 CHUDSelection status response cached for GET_STATUS */
+    uint8_t c01_pay[2] = { 0x00, 0x1F };
+    VMost_Msg_t c01_msg;
+    memset(&c01_msg, 0, sizeof(c01_msg));
+    c01_msg.dev_addr = 0x0101;
+    c01_msg.fblock_id = HUD_FBLOCK_ID;
+    c01_msg.inst_id = HUD_INST_ID;
+    c01_msg.func_id = HUD_FUNC_HUD_SELECTION;
+    c01_msg.op_type = VMOST_OP_STATUS;
+    c01_msg.data_len = sizeof(c01_pay);
+    c01_msg.data = c01_pay;
+    on_most_msg(&c01_msg, NULL);
+    assert(hud_ctl_handle_line("GET_STATUS\n", ctl_resp, sizeof(ctl_resp), 192400) == 0);
+    assert(strstr(ctl_resp, "c01_ok=1 c01=0x001f") != NULL);
+
     printf("test_hud_bridge: ALL TESTS PASSED\n");
     return 0;
 }

@@ -591,6 +591,103 @@ int main(void) {
     assert(frame.street_text[0] == '\0');
     assert(frame.man_type == 0);
 
+    /* 14. HudConfig parse/sanitize, colors, arc_poly_compat, layouts, and content toggles */
+    HudConfig cfg;
+    hud_config_set_defaults(&cfg);
+    assert(cfg.enabled == 1 && cfg.show_lanes == 1 && cfg.show_street == 1 && cfg.show_distance == 1);
+    assert(cfg.oem_yield == 1 && cfg.force_ascii == 0 && cfg.layout_mode == HUD_LAYOUT_COMPOSITE);
+    assert(cfg.primary_color == 4 && cfg.dim_color == 3 && cfg.arc_poly_compat == 1);
+
+    /* Invalid out-of-domain values must be rejected/clamped safely */
+    assert(hud_config_parse_text(&cfg, "primary_color=99\ndim_color=1\nlayout_mode=7\n") == 0);
+    assert(cfg.primary_color == 4 && cfg.dim_color == 3 && cfg.layout_mode == HUD_LAYOUT_COMPOSITE);
+    assert(hud_config_parse_text(&cfg, "primary_color=6\ndim_color=0\nlayout_mode=1\nshow_street=0\nshow_distance=0\n") == 5);
+    assert(cfg.primary_color == 6 && cfg.dim_color == 0 && cfg.layout_mode == HUD_LAYOUT_SPLIT);
+    assert(cfg.show_street == 0 && cfg.show_distance == 0);
+
+    /* Test frame with primary_color=6 + arc_poly_compat=1 + dim_color=0 + SPLIT layout:
+     * - street_text and dist_text/unit_text must be empty
+     * - all emitted icon/lane commands must use color 6 (no dim_color=0, no 0x021E HUD_CMD_CIRCLE)
+     * - lane_polys populated in SPLIT layout */
+    HudRenderFrame f_cfg;
+    hud_render_build_test_frame_ex(120, 72, 184, 17, "测试路名", &cfg, &f_cfg);
+    assert(f_cfg.visible == 1);
+    assert(f_cfg.street_text[0] == '\0');
+    assert(f_cfg.dist_text[0] == '\0' && f_cfg.unit_text[0] == '\0');
+    assert(f_cfg.lane_visible == 1 && f_cfg.lane_poly_count > 0);
+    assert(f_cfg.icon_poly_count > 0);
+    for (uint8_t i = 0; i < f_cfg.icon_poly_count; i++) {
+        assert(f_cfg.icon_polys[i].color == 6);
+        assert(f_cfg.icon_polys[i].kind == HUD_CMD_POLYGON);
+    }
+    for (uint8_t i = 0; i < f_cfg.lane_poly_count; i++) {
+        assert(f_cfg.lane_polys[i].color == 6);
+        assert(f_cfg.lane_polys[i].kind == HUD_CMD_POLYGON);
+    }
+
+    /* With arc_poly_compat=0 and primary_color=6, native 0x021E circle/arc cmds are preserved */
+    cfg.arc_poly_compat = 0;
+    hud_render_build_test_frame_ex(120, 72, 184, 17, "测试路名", &cfg, &f_cfg);
+    int has_circle_cmd = 0;
+    for (uint8_t i = 0; i < f_cfg.icon_poly_count; i++) {
+        if (f_cfg.icon_polys[i].kind == HUD_CMD_CIRCLE) has_circle_cmd = 1;
+    }
+    assert(has_circle_cmd == 1);
+
+    /* MINIMAL layout suppresses lane guidance completely */
+    hud_config_set_defaults(&cfg);
+    cfg.layout_mode = HUD_LAYOUT_MINIMAL;
+    hud_render_build_test_frame_ex(120, 72, 184, 17, "极简路名", &cfg, &f_cfg);
+    assert(f_cfg.lane_visible == 0 && f_cfg.lane_poly_count == 0);
+    assert(strcmp(f_cfg.street_text, "极简路名") == 0);
+
+    /* Verify default HudConfig is byte-for-byte identical to legacy NULL/default path */
+    HudConfig def_cfg;
+    hud_config_set_defaults(&def_cfg);
+    HudRenderFrame f_legacy, f_def;
+    hud_render_build_test_frame(120, 72, 184, 17, "长安街", &f_legacy);
+    hud_render_build_test_frame_ex(120, 72, 184, 17, "长安街", &def_cfg, &f_def);
+    assert(f_legacy.content_hash == f_def.content_hash);
+    assert(f_legacy.icon_hash == f_def.icon_hash);
+    assert(f_legacy.lane_hash == f_def.lane_hash);
+    assert(f_legacy.icon_poly_count == f_def.icon_poly_count);
+
+    /* Verify arc_poly_compat polygons stay within car-verified <= 22 vertices and dim_color=0 keeps roundabout ring */
+    for (uint8_t i = 0; i < f_cfg.icon_poly_count; i++) {
+        if (f_cfg.icon_polys[i].kind == HUD_CMD_POLYGON) {
+            assert(f_cfg.icon_polys[i].num_pts <= 22);
+        }
+    }
+    RgdState st_rb;
+    rgd_state_init(&st_rb);
+    st_rb.route_state = 1;
+    st_rb.ever_active = 1;
+    st_rb.last_active_ms = 8000;
+    st_rb.has_man_current = 1;
+    st_rb.man_current_idx = 0;
+    st_rb.man_count = 1;
+    st_rb.maneuvers[0].valid = 1;
+    st_rb.maneuvers[0].index = 0;
+    st_rb.maneuvers[0].type = 7; /* ENTER_ROUNDABOUT */
+    st_rb.maneuvers[0].junction_type = 1;
+    st_rb.maneuvers[0].has_exit_angle = 1;
+    st_rb.maneuvers[0].exit_angle = 90;
+    st_rb.maneuvers[0].junction_angle_count = 2;
+    st_rb.maneuvers[0].junction_angles[0] = -90;
+    st_rb.maneuvers[0].junction_angles[1] = 0;
+    HudConfig rb_cfg;
+    hud_config_set_defaults(&rb_cfg);
+    rb_cfg.dim_color = 0;
+    HudRenderFrame f_rb;
+    hud_render_build_frame_ex(&st_rb, 8000, 120, 72, 184, 17, &rb_cfg, &f_rb);
+    int has_rb_ring = 0;
+    for (uint8_t i = 0; i < f_rb.icon_poly_count; i++) {
+        if (f_rb.icon_polys[i].kind == HUD_CMD_CIRCLE && f_rb.icon_polys[i].circle_type == HUD_CIRCLE_FULL) {
+            has_rb_ring = 1;
+        }
+    }
+    assert(has_rb_ring == 1);
+
     printf("ALL test_hud_render ASSERTIONS PASSED!\n");
     return 0;
 }
