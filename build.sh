@@ -10,13 +10,20 @@ if [ -z "$READELF" ] && [ -x "$HOME/Library/Android/sdk/ndk/28.2.13676358/toolch
   READELF="$HOME/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-readelf"
 fi
 
-echo "[0/4] Running host unit tests (test_hud_render, test_hud_bridge)..."
+echo "[0/5] Running host unit tests (test_hud_render, test_hud_bridge, test_hud_app_host, test_obd_probe)..."
 cc -Wall -Wextra -Werror -O2 -I"$ROOT/include" "$ROOT/tests/test_hud_render.c" "$ROOT/src/hud_render.c" -lm -o "${TMPDIR:-/tmp}/test_hud_render_host"
 "${TMPDIR:-/tmp}/test_hud_render_host"
 rm -f "${TMPDIR:-/tmp}/test_hud_render_host"
 cc -Wall -Wextra -Werror -Wno-unused-function -O2 -I"$ROOT/include" "$ROOT/tests/test_hud_bridge.c" "$ROOT/src/hud_render.c" -lm -o "${TMPDIR:-/tmp}/test_hud_bridge_host"
 "${TMPDIR:-/tmp}/test_hud_bridge_host"
 rm -f "${TMPDIR:-/tmp}/test_hud_bridge_host"
+cc -Wall -Wextra -Werror -O2 -I"$ROOT/include" "$ROOT/tests/test_obd_probe.c" "$ROOT/src/obd_proto.c" -lm -lpthread -o "${TMPDIR:-/tmp}/test_obd_probe_host"
+"${TMPDIR:-/tmp}/test_obd_probe_host"
+rm -f "${TMPDIR:-/tmp}/test_obd_probe_host"
+c++ -std=gnu++98 -Wall -Wextra -Werror -O2 -I"$ROOT/include" -I"$ROOT/plugin-app/src" "$ROOT/plugin-app/tests/test_hud_app_host.cpp" -lpthread -o "${TMPDIR:-/tmp}/test_hud_app_host"
+"${TMPDIR:-/tmp}/test_hud_app_host"
+rm -f "${TMPDIR:-/tmp}/test_hud_app_host"
+python3 "$ROOT/plugin-app/tests/test_hud_app_resources.py"
 
 if [ ! -f "$RUNTIME_LIB/libvmostclient.so.1.6.0" ] || [ ! -f "$RUNTIME_LIB/libvmost.so.1.6.0" ]; then
   echo "ERROR: Missing EntryNav2 runtime libraries under RUNTIME_LIB=$RUNTIME_LIB" >&2
@@ -75,7 +82,7 @@ zig cc \
   -Wl,-soname,apnl6-hud-shim.so \
   -o "$OUT_DIR/apnl6-hud-shim.so"
 
-echo "[5/5] Building hud_bridge..."
+echo "[5/6] Building hud_bridge..."
 zig cc \
   -target arm-linux-gnueabihf.2.15 \
   -mcpu=cortex_a15+neon \
@@ -88,10 +95,31 @@ zig cc \
   -Wl,--allow-shlib-undefined \
   -o "$OUT_DIR/hud_bridge"
 
+echo "[6/7] Building obd_probe..."
+zig cc \
+  -target arm-linux-gnueabihf.2.15 \
+  -mcpu=cortex_a15+neon \
+  -O2 -Wall -Wextra \
+  -I"$ROOT/include" \
+  "$ROOT/src/obd_probe.c" \
+  "$ROOT/src/obd_proto.c" \
+  -L"$LINK_DIR" -lvmostclient -lvmost -lm \
+  -Wl,-rpath,/usr/local/lib \
+  -Wl,--allow-shlib-undefined \
+  -o "$OUT_DIR/obd_probe"
+
 python3 "$ROOT/tests/check_diagnostic_assets.py" "$OUT_DIR"
 
+RUNTIME_TAR="${RUNTIME_TAR:-$ROOT/../runtime.tar}"
+if [ -f "$RUNTIME_TAR" ]; then
+  echo "[7/7] Building CarPlayHudApp.tar (native settings PluginApp)..."
+  python3 "$ROOT/plugin-app/toolchain/hud_app_arm.py" build --runtime "$RUNTIME_TAR" --package "$OUT_DIR/CarPlayHudApp.tar"
+else
+  echo "[7/7] Skipping CarPlayHudApp.tar (set RUNTIME_TAR=/path/to/runtime.tar to build PluginApp)"
+fi
+
 echo "=== Verification ==="
-for art in "$OUT_DIR/hud_probe" "$OUT_DIR/carplay-shim.so" "$OUT_DIR/apnl6-hud-shim.so" "$OUT_DIR/rgd_listen" "$OUT_DIR/hud_bridge"; do
+for art in "$OUT_DIR/hud_probe" "$OUT_DIR/carplay-shim.so" "$OUT_DIR/apnl6-hud-shim.so" "$OUT_DIR/rgd_listen" "$OUT_DIR/hud_bridge" "$OUT_DIR/obd_probe"; do
   echo "--- $art ---"
   file "$art"
   if [ -n "$READELF" ] && [ -x "$READELF" ]; then
