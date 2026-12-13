@@ -44,7 +44,7 @@ Installing the optional `CarPlayHudApp` PluginApp adds a native **`CarPlay HUD`*
 | **Display Colors (Car-Calibrated Palette + 5s Preview)** | **Display Layout (Composite / OEM Split / Minimal)** | **Status & Maintenance (Live State & Packet Count)** |
 | ![Display Colors Settings](docs/realcar_hud_app_colors.jpg) | ![Display Layout Settings](docs/realcar_hud_app_layout.jpg) | ![Status & Maintenance Page](docs/realcar_hud_app_status.jpg) |
 
-*Note: These photos were taken right after staging the plugin while waiting for a head-unit reboot (hence the offline bridge notice on the home/status screens). Once rebooted with `v0.15.3` `hud_bridge` active, the app reports "Online" and live CarPlay packet counts automatically even before CarPlay connects.*
+*Note: The Status & Maintenance photo shows live online telemetry after reboot (`Online` / `apnl6 hooked` / `HUD: v0.15.3 · persistent`); the home screen photo was taken right before the post-install reboot, so its bottom status line briefly reads offline until `hud_bridge` starts.*
 
 ---
 
