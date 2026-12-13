@@ -20,13 +20,24 @@ extern "C" {
 #define HUD_LAYOUT_SPLIT        1   /* Dedicated 1.LaneGuidance (184x17) + full 72px GuidingIcon */
 #define HUD_LAYOUT_MINIMAL      2   /* Arrow only (hide lanes), full 72px GuidingIcon */
 
-/* Verified OEM palette domain on EntryNav2 MOST FBlock 0x82:
- *   0x0218 LineColor: 1..11
- *   0x021B FillColor: 2..11
- * Unified safe color index range is 2..11.
+/* Real-car + apnnavc verified OEM palette on MINI F56 EntryNav2 MOST FBlock 0x82/0x00:
+ *   0x01: disallowed as fill (<= 1 rejected by DisplayImageAddPolygon/Circle)
+ *   0x02: OEM green (ID4 road outline / stFcHud_Road)
+ *   0x03: OEM grey  (ID4 lane BG / default dim_color)
+ *   0x04: pure white (stL6HUD_* arrows & roundabouts / default primary_color)
+ *   0x05: green (ID5 highlight pair of 0x02)
+ *   0x06: white (ID4 exit arrow, duplicates 0x04 on MINI F56)
+ *   0x07: bright white (ID5 pair of 0x06)
+ *   0x08: dark grey (ID5 pair of 0x03)
+ *   0x09 / 0x0A: black/transparent cutout mask (invisible when drawn standalone; rejected)
+ *   0x0B: classic orange (stL6HUD_*Warning* / MarkFlag)
  * dim_color == 0 hides secondary/non-recommended roads and lane branches. */
 #define HUD_COLOR_MIN           2
 #define HUD_COLOR_MAX           11
+
+static inline int hud_color_is_valid_visible(long v) {
+    return (v >= HUD_COLOR_MIN && v <= HUD_COLOR_MAX && v != 9 && v != 10);
+}
 
 typedef struct {
     uint8_t enabled;          /* 1 = projection enabled (default), 0 = release HUD */
@@ -36,9 +47,9 @@ typedef struct {
     uint8_t oem_yield;        /* 1 = honor apnl6 OEM yield events (default), 0 = ignore */
     uint8_t force_ascii;      /* 0 = auto UTF-16BE CJK (default), 1 = ASCII only */
     uint8_t layout_mode;      /* 0 = composite (default), 1 = split, 2 = minimal */
-    uint8_t primary_color;    /* 2..11 (default 4 = HUD_COLOR_WHITE) */
-    uint8_t dim_color;        /* 0 (hide) or 2..11 (default 3 = HUD_COLOR_DIM) */
-    uint8_t arc_poly_compat;  /* 1 = poly-approx 0x021E arcs when color > 4 (default), 0 = native */
+    uint8_t primary_color;    /* visible OEM slot {2..8, 11}; default 4 (pure white) */
+    uint8_t dim_color;        /* 0 (hide) or visible OEM slot {2..8, 11}; default 3 (grey) */
+    uint8_t arc_poly_compat;  /* 0 = native smooth 0x021E arcs (default), 1 = poly-approx >4 */
 } HudConfig;
 
 static inline void hud_config_set_defaults(HudConfig *cfg) {
@@ -52,7 +63,7 @@ static inline void hud_config_set_defaults(HudConfig *cfg) {
     cfg->layout_mode     = HUD_LAYOUT_COMPOSITE;
     cfg->primary_color   = 4; /* HUD_COLOR_WHITE */
     cfg->dim_color       = 3; /* HUD_COLOR_DIM */
-    cfg->arc_poly_compat = 1;
+    cfg->arc_poly_compat = 0;
 }
 
 static inline void hud_config_sanitize(HudConfig *cfg) {
@@ -66,10 +77,10 @@ static inline void hud_config_sanitize(HudConfig *cfg) {
     if (cfg->layout_mode > HUD_LAYOUT_MINIMAL) {
         cfg->layout_mode = HUD_LAYOUT_COMPOSITE;
     }
-    if (cfg->primary_color < HUD_COLOR_MIN || cfg->primary_color > HUD_COLOR_MAX) {
+    if (!hud_color_is_valid_visible(cfg->primary_color)) {
         cfg->primary_color = 4;
     }
-    if (cfg->dim_color != 0 && (cfg->dim_color < HUD_COLOR_MIN || cfg->dim_color > HUD_COLOR_MAX)) {
+    if (cfg->dim_color != 0 && !hud_color_is_valid_visible(cfg->dim_color)) {
         cfg->dim_color = 3;
     }
     cfg->arc_poly_compat = cfg->arc_poly_compat ? 1 : 0;
@@ -97,10 +108,10 @@ static inline int hud_config_apply_kv(HudConfig *cfg, const char *key, const cha
         if (v < HUD_LAYOUT_COMPOSITE || v > HUD_LAYOUT_MINIMAL) return 0;
         cfg->layout_mode = (uint8_t)v;
     } else if (strcmp(key, "primary_color") == 0) {
-        if (v < HUD_COLOR_MIN || v > HUD_COLOR_MAX) return 0;
+        if (!hud_color_is_valid_visible(v)) return 0;
         cfg->primary_color = (uint8_t)v;
     } else if (strcmp(key, "dim_color") == 0) {
-        if (v != 0 && (v < HUD_COLOR_MIN || v > HUD_COLOR_MAX)) return 0;
+        if (v != 0 && !hud_color_is_valid_visible(v)) return 0;
         cfg->dim_color = (uint8_t)v;
     } else if (strcmp(key, "arc_poly_compat") == 0) {
         cfg->arc_poly_compat = (v != 0) ? 1 : 0;

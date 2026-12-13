@@ -74,11 +74,24 @@ def test_resources():
             w, h = struct.unpack_from(">II", png, 16)
             assert (w, h) == (63, 54), f"unexpected icon size {(w, h)}"
 
+        # Verify deprecated actions/models are removed in v0.15.2/v0.15.3
+        assert "202" not in action_set and "215" not in action_set
+        assert "222" not in action_set and "224" not in action_set
+        assert "315" not in model_set and "324" not in model_set
+        assert "415" not in model_set and "422" not in model_set and "424" not in model_set
+
+        # Verify State 10 ends with status (109) + Built By TAO credit (110) and has no preview button (102)
+        st10_ids = [el.attrib["id"] for el in app.findall("hmiStates/hmiState[@id='10']/components/*")]
+        assert "102" not in st10_ids and st10_ids[-2:] == ["109", "110"], st10_ids
+
+        # Verify State 14 places credit (149) right after CarPlay counter (144) and before separator (145)
+        st14_ids = [el.attrib["id"] for el in app.findall("hmiStates/hmiState[@id='14']/components/*")]
+        assert st14_ids == ["141", "142", "143", "144", "149", "145", "146", "147", "148"], st14_ids
+
         # 4. Texts.zip contains all locales and all textIds referenced in XML + C++ ranges
         referenced_tids = {int(el.attrib["textId"]) for el in app.findall("models/textIdModel")}
-        for c in range(2, 12):
+        for c in (2, 3, 4, 5, 6, 7, 8, 11):
             referenced_tids.add(100 + c)
-            referenced_tids.add(120 + c)
             referenced_tids.add(140 + c)
         referenced_tids.add(140)
         with zipfile.ZipFile(out / "CarPlayHudApp_ALL_Texts.zip") as z:
@@ -91,6 +104,11 @@ def test_resources():
                     k, v = line.split("=", 1)
                     rows[int(k)] = v
                 assert 100000 in rows
+                assert rows[24] == "Built By TAO"
+                assert rows[71] == "Built By TAO · Github.com/cerary"
+                for c in (2, 3, 4, 11):
+                    assert "0x" not in rows[100 + c], rows[100 + c]
+                    assert "0x" not in rows[140 + c], rows[140 + c]
                 missing = referenced_tids - set(rows.keys())
                 assert not missing, f"{fname} missing textIds: {missing}"
 

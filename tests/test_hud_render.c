@@ -591,24 +591,26 @@ int main(void) {
     assert(frame.street_text[0] == '\0');
     assert(frame.man_type == 0);
 
-    /* 14. HudConfig parse/sanitize, colors, arc_poly_compat, layouts, and content toggles */
+    /* 14. HudConfig parse/sanitize, colors, Plan A native arcs, layouts, and content toggles */
     HudConfig cfg;
     hud_config_set_defaults(&cfg);
     assert(cfg.enabled == 1 && cfg.show_lanes == 1 && cfg.show_street == 1 && cfg.show_distance == 1);
     assert(cfg.oem_yield == 1 && cfg.force_ascii == 0 && cfg.layout_mode == HUD_LAYOUT_COMPOSITE);
-    assert(cfg.primary_color == 4 && cfg.dim_color == 3 && cfg.arc_poly_compat == 1);
+    assert(cfg.primary_color == 4 && cfg.dim_color == 3 && cfg.arc_poly_compat == 0);
 
-    /* Invalid out-of-domain values must be rejected/clamped safely */
-    assert(hud_config_parse_text(&cfg, "primary_color=99\ndim_color=1\nlayout_mode=7\n") == 0);
+    /* Invalid out-of-domain and invisible cutout values (9/10) must be rejected/clamped safely */
+    assert(hud_config_parse_text(&cfg, "primary_color=99\nprimary_color=9\nprimary_color=10\ndim_color=1\ndim_color=9\ndim_color=10\nlayout_mode=7\n") == 0);
     assert(cfg.primary_color == 4 && cfg.dim_color == 3 && cfg.layout_mode == HUD_LAYOUT_COMPOSITE);
-    assert(hud_config_parse_text(&cfg, "primary_color=6\ndim_color=0\nlayout_mode=1\nshow_street=0\nshow_distance=0\n") == 5);
-    assert(cfg.primary_color == 6 && cfg.dim_color == 0 && cfg.layout_mode == HUD_LAYOUT_SPLIT);
-    assert(cfg.show_street == 0 && cfg.show_distance == 0);
+    cfg.primary_color = 9;
+    cfg.dim_color = 10;
+    hud_config_sanitize(&cfg);
+    assert(cfg.primary_color == 4 && cfg.dim_color == 3);
 
-    /* Test frame with primary_color=6 + arc_poly_compat=1 + dim_color=0 + SPLIT layout:
-     * - street_text and dist_text/unit_text must be empty
-     * - all emitted icon/lane commands must use color 6 (no dim_color=0, no 0x021E HUD_CMD_CIRCLE)
-     * - lane_polys populated in SPLIT layout */
+    /* Plan A default (arc_poly_compat=0) preserves smooth native 0x021E circle/arc cmds for 0x0B orange */
+    assert(hud_config_parse_text(&cfg, "primary_color=11\ndim_color=0\nlayout_mode=1\nshow_street=0\nshow_distance=0\n") == 5);
+    assert(cfg.primary_color == 11 && cfg.dim_color == 0 && cfg.layout_mode == HUD_LAYOUT_SPLIT);
+    assert(cfg.show_street == 0 && cfg.show_distance == 0 && cfg.arc_poly_compat == 0);
+
     HudRenderFrame f_cfg;
     hud_render_build_test_frame_ex(120, 72, 184, 17, "测试路名", &cfg, &f_cfg);
     assert(f_cfg.visible == 1);
@@ -616,23 +618,27 @@ int main(void) {
     assert(f_cfg.dist_text[0] == '\0' && f_cfg.unit_text[0] == '\0');
     assert(f_cfg.lane_visible == 1 && f_cfg.lane_poly_count > 0);
     assert(f_cfg.icon_poly_count > 0);
-    for (uint8_t i = 0; i < f_cfg.icon_poly_count; i++) {
-        assert(f_cfg.icon_polys[i].color == 6);
-        assert(f_cfg.icon_polys[i].kind == HUD_CMD_POLYGON);
-    }
-    for (uint8_t i = 0; i < f_cfg.lane_poly_count; i++) {
-        assert(f_cfg.lane_polys[i].color == 6);
-        assert(f_cfg.lane_polys[i].kind == HUD_CMD_POLYGON);
-    }
-
-    /* With arc_poly_compat=0 and primary_color=6, native 0x021E circle/arc cmds are preserved */
-    cfg.arc_poly_compat = 0;
-    hud_render_build_test_frame_ex(120, 72, 184, 17, "测试路名", &cfg, &f_cfg);
     int has_circle_cmd = 0;
     for (uint8_t i = 0; i < f_cfg.icon_poly_count; i++) {
+        assert(f_cfg.icon_polys[i].color == 11);
         if (f_cfg.icon_polys[i].kind == HUD_CMD_CIRCLE) has_circle_cmd = 1;
     }
     assert(has_circle_cmd == 1);
+    for (uint8_t i = 0; i < f_cfg.lane_poly_count; i++) {
+        assert(f_cfg.lane_polys[i].color == 11);
+    }
+
+    /* Explicit arc_poly_compat=1 fallback still works if ever opted in via hud.conf */
+    cfg.arc_poly_compat = 1;
+    hud_render_build_test_frame_ex(120, 72, 184, 17, "测试路名", &cfg, &f_cfg);
+    for (uint8_t i = 0; i < f_cfg.icon_poly_count; i++) {
+        assert(f_cfg.icon_polys[i].color == 11);
+        assert(f_cfg.icon_polys[i].kind == HUD_CMD_POLYGON);
+    }
+    for (uint8_t i = 0; i < f_cfg.lane_poly_count; i++) {
+        assert(f_cfg.lane_polys[i].color == 11);
+        assert(f_cfg.lane_polys[i].kind == HUD_CMD_POLYGON);
+    }
 
     /* MINIMAL layout suppresses lane guidance completely */
     hud_config_set_defaults(&cfg);

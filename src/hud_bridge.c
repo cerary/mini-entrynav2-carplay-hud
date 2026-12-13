@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -27,7 +28,7 @@
 #include "iap2_rgd.h"
 #include "vmost_api.h"
 
-#define HUD_BRIDGE_VERSION             "0.15.1"
+#define HUD_BRIDGE_VERSION             "0.15.3"
 #define HUD_LOG_RING_CAP               (64 * 1024)
 #define HUD_LOG_MAX_CLIENTS            4
 #define HUD_OEM_ACK_COALESCE_MS         60ULL   /* coalesce burst acks after OEM clear */
@@ -1642,12 +1643,93 @@ static void ctl_accept_and_serve(uint64_t tnow) {
     }
 }
 
+static int hud_ctl_client_send(const char *sock_path, const char *cmd, char *out, size_t cap) {
+    if (!sock_path || !sock_path[0] || !cmd || !cmd[0] || !out || cap < 2) return -1;
+    out[0] = '\0';
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+
+    struct timeval tv;
+    tv.tv_sec = 1;
+    tv.tv_usec = 0;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(sock_path) >= sizeof(addr.sun_path)) {
+        close(fd);
+        return -1;
+    }
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    char wire[512];
+    size_t clen = strlen(cmd);
+    int has_nl = (clen > 0 && cmd[clen - 1] == '\n');
+    int wlen = snprintf(wire, sizeof(wire), has_nl ? "%s" : "%s\n", cmd);
+    if (wlen <= 0 || (size_t)wlen >= sizeof(wire)) {
+        close(fd);
+        return -1;
+    }
+
+    size_t sent = 0;
+    while (sent < (size_t)wlen) {
+        ssize_t n = send(fd, wire + sent, (size_t)wlen - sent, MSG_NOSIGNAL);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        sent += (size_t)n;
+    }
+
+    size_t got = 0;
+    while (got + 1 < cap) {
+        ssize_t n = recv(fd, out + got, cap - 1 - got, 0);
+        if (n > 0) {
+            got += (size_t)n;
+            if (memchr(out, '\n', got) != NULL) break;
+        } else if (n == 0) {
+            break;
+        } else {
+            if (errno == EINTR) continue;
+            break;
+        }
+    }
+    out[got] = '\0';
+    close(fd);
+    return (got > 0) ? 0 : -1;
+}
+
 #ifndef HUD_BRIDGE_HOST_TEST
 static void print_usage(const char *prog) {
     printf("Usage:\n"
            "  %s [--dev 0x0101] [--ascii] [--config /path/to/hud.conf]\n"
-           "  %s --test-lanes [--dev 0x0101] [--ascii] [--config /path/to/hud.conf] [street_text]\n",
-           prog, prog);
+           "  %s --test-lanes [--dev 0x0101] [--ascii] [--config /path/to/hud.conf] [street_text]\n"
+           "  %s --ctl <CMD> (e.g. GET_STATUS, \"PREVIEW 5\", RESET_HUD)\n",
+           prog, prog, prog);
+}
+
+static int run_ctl_client(const char *cmd) {
+    char resp[768];
+    if (hud_ctl_client_send(HUD_CTL_SOCK_PATH, cmd, resp, sizeof(resp)) != 0) {
+        fprintf(stderr, "hud_bridge --ctl failed: cannot reach %s (%s)\n",
+                HUD_CTL_SOCK_PATH, strerror(errno));
+        return 1;
+    }
+    size_t len = strlen(resp);
+    if (len > 0) {
+        fputs(resp, stdout);
+        if (resp[len - 1] != '\n') fputc('\n', stdout);
+    }
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -1669,6 +1751,7 @@ int main(int argc, char **argv) {
     uint16_t dev_override = 0;
     int test_lanes = 0;
     const char *test_street = "HUD 车道引导测试";
+    const char *ctl_cmd = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dev") == 0 && i + 1 < argc) {
@@ -1678,6 +1761,8 @@ int main(int argc, char **argv) {
             g_force_ascii = 1;
         } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
             g_config_path = argv[++i];
+        } else if (strcmp(argv[i], "--ctl") == 0 && i + 1 < argc) {
+            ctl_cmd = argv[++i];
         } else if (strcmp(argv[i], "--test-lanes") == 0) {
             test_lanes = 1;
             if (i + 1 < argc && argv[i + 1][0] != '-') {
@@ -1687,6 +1772,10 @@ int main(int argc, char **argv) {
             print_usage(argv[0]);
             return 0;
         }
+    }
+
+    if (ctl_cmd != NULL) {
+        return run_ctl_client(ctl_cmd);
     }
 
     int cfg_loaded = hud_config_load_readonly(g_config_path);

@@ -25,9 +25,46 @@
 #include "hud_ctl_client.hpp"
 #include "hud_storage.hpp"
 
-#define CHUD_APP_VERSION "0.15.1 EntryNav2"
+#define CHUD_APP_VERSION "0.15.3 EntryNav2"
 
 namespace chud {
+
+// UTF-8 -> NUL-terminated UTF-16LE (BMP) converter for bmw::BasicString<unsigned short>.
+// EntryNav2 PluginApp::updateModel(id, const char*) uses 8-bit Latin-1, whereas
+// updateModel(id, const BasicString<unsigned short>&) renders native Unicode/CJK cleanly.
+inline size_t utf8ToUtf16(const char* src, unsigned short* dst, size_t cap) {
+    if (!dst || cap == 0) return 0;
+    size_t out = 0;
+    if (!src) {
+        dst[0] = 0;
+        return 0;
+    }
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(src);
+    while (*p && out + 1 < cap) {
+        unsigned cp = 0;
+        if (*p < 0x80) {
+            cp = *p++;
+        } else if ((*p & 0xE0) == 0xC0 && p[1]) {
+            cp = (static_cast<unsigned>(p[0] & 0x1F) << 6) |
+                 static_cast<unsigned>(p[1] & 0x3F);
+            p += 2;
+        } else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) {
+            cp = (static_cast<unsigned>(p[0] & 0x0F) << 12) |
+                 (static_cast<unsigned>(p[1] & 0x3F) << 6) |
+                 static_cast<unsigned>(p[2] & 0x3F);
+            p += 3;
+        } else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) {
+            cp = '?';
+            p += 4;
+        } else {
+            cp = '?';
+            p += 1;
+        }
+        dst[out++] = static_cast<unsigned short>(cp <= 0xFFFF ? cp : '?');
+    }
+    dst[out] = 0;
+    return out;
+}
 
 struct ModelSink {
     void* ctx;
@@ -49,17 +86,21 @@ public:
     char         dataDir[192];
     char         confPath[256];
     char         sockPath[128];
+    char         persistBinPath[192];
+    char         persistUnitPath[192];
 
     // Last-pushed model cache (dirty-diff: avoids redundant Etch RPCs)
     bool         cacheValid;
     bool         cachedBool[600];
     unsigned     cachedTid[600];
-    char         cachedHudLine[96];
-    char         cachedRgdLine[96];
+    char         cachedHudLine[128];
+    char         cachedRgdLine[128];
     unsigned     forceBoolModelId; // non-zero to force re-asserting a clicked radio checkbox
 
     Controller() {
         resetPaths(CHUD_DATA_DIR, HUD_CTL_SOCK_PATH);
+        snprintf(persistBinPath, sizeof(persistBinPath), "/opt/hud-port/hud_bridge");
+        snprintf(persistUnitPath, sizeof(persistUnitPath), "/etc/systemd/system/hud-bridge.service");
         hud_config_set_defaults(&cfg);
         status.clear();
         cfgDirty = false;
@@ -87,10 +128,32 @@ public:
 
     void loadFromDisk() {
         loadHudConfigFile(confPath, cfg);
-        cfgDirty = false;
+        bool migrated = false;
+        if (cfg.arc_poly_compat != 0) {
+            cfg.arc_poly_compat = 0;
+            migrated = true;
+        }
+        if (cfg.force_ascii != 0) {
+            cfg.force_ascii = 0;
+            migrated = true;
+        }
+        if (cfg.primary_color != 4 && cfg.primary_color != 11 && cfg.primary_color != 2) {
+            cfg.primary_color = (cfg.primary_color == 5) ? 2 : 4;
+            migrated = true;
+        }
+        if (cfg.dim_color != 3 && cfg.dim_color != 2 && cfg.dim_color != 0) {
+            cfg.dim_color = (cfg.dim_color == 5) ? 2 : 3;
+            migrated = true;
+        }
+        hud_config_sanitize(&cfg);
+        cfgDirty = migrated;
         initAtSec = monoSec();
         stableMarked = false;
         invalidateCache();
+    }
+
+    bool isBridgePersisted() const {
+        return fileExists(persistBinPath) && fileExists(persistUnitPath);
     }
 
     void saveIfDirty() {
@@ -155,17 +218,12 @@ public:
     }
 
     static unsigned nextPrimaryPreset(unsigned cur) {
-        static const unsigned kPresets[] = { 4, 6, 2, 9, 11 };
+        static const unsigned kPresets[] = { 4, 11, 2 };
         const size_t n = sizeof(kPresets) / sizeof(kPresets[0]);
         for (size_t i = 0; i < n; ++i) {
             if (kPresets[i] == cur) return kPresets[(i + 1) % n];
         }
         return kPresets[0];
-    }
-
-    static unsigned stepPrimaryPalette(unsigned cur) {
-        if (cur < HUD_COLOR_MIN || cur >= HUD_COLOR_MAX) return HUD_COLOR_MIN;
-        return cur + 1;
     }
 
     static unsigned nextDimColor(unsigned cur) {
@@ -192,7 +250,6 @@ public:
             cfg.enabled = cfg.enabled ? 0 : 1;
             configChanged = true;
             break;
-        case kActPreview5s:
         case kActPreviewContent:
         case kActPreviewColors:
         case kActPreviewLayout: {
@@ -223,24 +280,12 @@ public:
             cfg.oem_yield = cfg.oem_yield ? 0 : 1;
             configChanged = true;
             break;
-        case kActToggleAscii:
-            cfg.force_ascii = cfg.force_ascii ? 0 : 1;
-            configChanged = true;
-            break;
         case kActCyclePriPreset:
             cfg.primary_color = static_cast<uint8_t>(nextPrimaryPreset(cfg.primary_color));
             configChanged = true;
             break;
-        case kActStepPriPalette:
-            cfg.primary_color = static_cast<uint8_t>(stepPrimaryPalette(cfg.primary_color));
-            configChanged = true;
-            break;
         case kActCycleDimColor:
             cfg.dim_color = static_cast<uint8_t>(nextDimColor(cfg.dim_color));
-            configChanged = true;
-            break;
-        case kActToggleArcCompat:
-            cfg.arc_poly_compat = cfg.arc_poly_compat ? 0 : 1;
             configChanged = true;
             break;
         case kActLayoutComposite:
@@ -313,8 +358,6 @@ public:
         emitBool(sink, kModelShowStreet,   cfg.show_street != 0);
         emitBool(sink, kModelShowDistance, cfg.show_distance != 0);
         emitBool(sink, kModelOemYield,     cfg.oem_yield != 0);
-        emitBool(sink, kModelForceAscii,   cfg.force_ascii != 0);
-        emitBool(sink, kModelArcCompat,    cfg.arc_poly_compat != 0);
         emitBool(sink, kModelLayComposite, cfg.layout_mode == HUD_LAYOUT_COMPOSITE);
         emitBool(sink, kModelLaySplit,     cfg.layout_mode == HUD_LAYOUT_SPLIT);
         emitBool(sink, kModelLayMinimal,   cfg.layout_mode == HUD_LAYOUT_MINIMAL);
@@ -333,12 +376,11 @@ public:
         emitTextId(sink, kModelMainStatus, mainTid);
 
         unsigned pri = cfg.primary_color;
-        if (pri < HUD_COLOR_MIN || pri > HUD_COLOR_MAX) pri = 4;
+        if (!hud_color_is_valid_visible(pri)) pri = 4;
         emitTextId(sink, kModelBtnPriPreset, kTidPriPresetBase + pri);
-        emitTextId(sink, kModelBtnPriStep,   kTidPriStepBase + pri);
 
         unsigned dim = cfg.dim_color;
-        if (dim != 0 && (dim < HUD_COLOR_MIN || dim > HUD_COLOR_MAX)) dim = 3;
+        if (dim != 0 && !hud_color_is_valid_visible(dim)) dim = 3;
         emitTextId(sink, kModelBtnDimColor, kTidDimBase + dim);
 
         // Status page localized rows
@@ -356,34 +398,22 @@ public:
         }
         emitTextId(sink, kModelStYield, stYield);
 
-        // Status page live telemetry ASCII rows (raDataModel)
-        char hudLine[96];
-        char rgdLine[96];
+        // Status page live summary rows (UTF-8 converted to UTF-16 for EntryNav2 raDataModel)
+        char hudLine[128];
+        char rgdLine[128];
+        const bool persisted = isBridgePersisted();
         if (status.online) {
-            if (status.c01_ok) {
-                snprintf(hudLine, sizeof(hudLine), "HUD: v%s dev=0x%04x %s c01=0x%04x err=%d",
-                         status.ver[0] ? status.ver : "?",
-                         static_cast<unsigned>(status.dev),
-                         status.hud_open ? "OPEN" : "IDLE",
-                         static_cast<unsigned>(status.c01),
-                         status.err_streak);
-            } else {
-                snprintf(hudLine, sizeof(hudLine), "HUD: v%s dev=0x%04x %s c01=-- err=%d",
-                         status.ver[0] ? status.ver : "?",
-                         static_cast<unsigned>(status.dev),
-                         status.hud_open ? "OPEN" : "IDLE",
-                         status.err_streak);
-            }
-            snprintf(rgdLine, sizeof(rgdLine), "RGD: rs=%u man=%u rx=%u/%u/%u oem=%u",
-                     static_cast<unsigned>(status.rs),
-                     static_cast<unsigned>(status.man_cnt),
-                     static_cast<unsigned>(status.rx5201),
-                     static_cast<unsigned>(status.rx5202),
-                     static_cast<unsigned>(status.rx5204),
-                     static_cast<unsigned>(status.oem_rx));
+            snprintf(hudLine, sizeof(hudLine), "HUD：v%s · %s",
+                     status.ver[0] ? status.ver : "?",
+                     persisted ? "已持久安装" : "内存模式");
+            unsigned long totalRx = static_cast<unsigned long>(status.rx5201) +
+                                    static_cast<unsigned long>(status.rx5202) +
+                                    static_cast<unsigned long>(status.rx5204);
+            snprintf(rgdLine, sizeof(rgdLine), "CarPlay：已收到 %lu 条", totalRx);
         } else {
-            snprintf(hudLine, sizeof(hudLine), "HUD: bridge offline (/tmp/hud_ctl.sock)");
-            snprintf(rgdLine, sizeof(rgdLine), "RGD: --");
+            snprintf(hudLine, sizeof(hudLine), "%s",
+                     persisted ? "HUD：未运行 · 已持久安装" : "HUD：未运行");
+            snprintf(rgdLine, sizeof(rgdLine), "CarPlay：未连接");
         }
         if (!cacheValid || strcmp(cachedHudLine, hudLine) != 0) {
             snprintf(cachedHudLine, sizeof(cachedHudLine), "%s", hudLine);
@@ -431,7 +461,10 @@ void sinkSetTextId(void* ctx, unsigned modelId, unsigned textId) {
     static_cast<bmw::PluginApp*>(ctx)->updateModel(modelId, bmw::TextID(textId));
 }
 void sinkSetData(void* ctx, unsigned modelId, const char* text) {
-    static_cast<bmw::PluginApp*>(ctx)->updateModel(modelId, text ? text : "");
+    unsigned short u16[128];
+    utf8ToUtf16(text ? text : "", u16, sizeof(u16) / sizeof(u16[0]));
+    bmw::BasicString<unsigned short> ws(u16);
+    static_cast<bmw::PluginApp*>(ctx)->updateModel(modelId, ws);
 }
 
 ModelSink makePluginSink(bmw::PluginApp* app) {
@@ -522,17 +555,13 @@ bool appOnInit(bmw::PluginApp* self) {
     g_app = self;
     // Register all action & state handlers before base onInit() (car-verified EntryAad order).
     regAction(self, kActToggleEnabled,   &onAction<kActToggleEnabled>);
-    regAction(self, kActPreview5s,       &onAction<kActPreview5s>);
     regAction(self, kActToggleLanes,     &onAction<kActToggleLanes>);
     regAction(self, kActToggleStreet,    &onAction<kActToggleStreet>);
     regAction(self, kActToggleDist,      &onAction<kActToggleDist>);
     regAction(self, kActToggleYield,     &onAction<kActToggleYield>);
-    regAction(self, kActToggleAscii,     &onAction<kActToggleAscii>);
     regAction(self, kActPreviewContent,  &onAction<kActPreviewContent>);
     regAction(self, kActCyclePriPreset,  &onAction<kActCyclePriPreset>);
-    regAction(self, kActStepPriPalette,  &onAction<kActStepPriPalette>);
     regAction(self, kActCycleDimColor,   &onAction<kActCycleDimColor>);
-    regAction(self, kActToggleArcCompat, &onAction<kActToggleArcCompat>);
     regAction(self, kActPreviewColors,   &onAction<kActPreviewColors>);
     regAction(self, kActLayoutComposite, &onAction<kActLayoutComposite>);
     regAction(self, kActLayoutSplit,     &onAction<kActLayoutSplit>);

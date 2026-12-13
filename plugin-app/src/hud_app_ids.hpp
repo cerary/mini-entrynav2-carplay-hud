@@ -26,19 +26,15 @@ enum ActionIds {
     kActOpenStatus    = 114,
 
     kActToggleEnabled = 201,
-    kActPreview5s     = 202,
 
     kActToggleLanes   = 211,
     kActToggleStreet  = 212,
     kActToggleDist    = 213,
     kActToggleYield   = 214,
-    kActToggleAscii   = 215,
     kActPreviewContent = 216,
 
     kActCyclePriPreset = 221,
-    kActStepPriPalette = 222,
     kActCycleDimColor  = 223,
-    kActToggleArcCompat = 224,
     kActPreviewColors  = 226,
 
     kActLayoutComposite = 231,
@@ -57,8 +53,6 @@ enum BoolModelIds {
     kModelShowStreet    = 312,
     kModelShowDistance  = 313,
     kModelOemYield      = 314,
-    kModelForceAscii    = 315,
-    kModelArcCompat     = 324,
     kModelLayComposite  = 331,
     kModelLaySplit      = 332,
     kModelLayMinimal    = 333
@@ -73,17 +67,15 @@ enum TextModelIds {
     kModelBtnLayout     = 405,
     kModelBtnStatus     = 406,
     kModelMainStatus    = 407,
+    kModelMainCredit    = 408,
 
     kModelLblLanes      = 411,
     kModelLblStreet     = 412,
     kModelLblDistance   = 413,
     kModelLblOemYield   = 414,
-    kModelLblForceAscii = 415,
 
     kModelBtnPriPreset  = 421,
-    kModelBtnPriStep    = 422,
     kModelBtnDimColor   = 423,
-    kModelLblArcCompat  = 424,
     kModelColorHint     = 425,
 
     kModelLblLayComp    = 431,
@@ -95,7 +87,7 @@ enum TextModelIds {
     kModelBtnRefresh    = 443,
     kModelBtnResetHud   = 444,
     kModelBtnResetDef   = 445,
-    kModelLblVersion    = 446
+    kModelStCredit      = 446
 };
 
 enum DataModelIds {
@@ -117,14 +109,13 @@ enum TextIds {
     kTidMainOffline     = 21,
     kTidMainDisabled    = 22,
     kTidMainYielding    = 23,
+    kTidMainCredit      = 24,
 
     kTidShowLanes       = 30,
     kTidShowStreet      = 31,
     kTidShowDistance    = 32,
     kTidOemYield        = 33,
-    kTidForceAscii      = 34,
 
-    kTidArcCompat       = 40,
     kTidColorHint       = 41,
 
     kTidLayComposite    = 50,
@@ -141,14 +132,12 @@ enum TextIds {
     kTidBtnRefresh      = 67,
     kTidBtnResetHud     = 68,
     kTidBtnResetDef     = 69,
-    kTidVersion         = 70,
+    kTidStCredit        = 71,
 
-    // Primary color preset button labels (100 + color index 2..11)
-    kTidPriPresetBase   = 100, // 102..111
-    // Primary color step button labels (120 + color index 2..11)
-    kTidPriStepBase     = 120, // 122..131
-    // Dim color labels (140 + color index 0 or 2..11)
-    kTidDimBase         = 140  // 140 (hide), 142..151
+    // Primary color preset button labels (100 + visible color index 2..8, 11)
+    kTidPriPresetBase   = 100, // 102..108, 111
+    // Dim color labels (140 + 0 or visible color index 2..8, 11)
+    kTidDimBase         = 140  // 140 (hide), 142..148, 151
 };
 
 } // namespace chud

@@ -80,7 +80,7 @@ static void* mockBridgeThread(void* arg) {
             }
             char resp[768];
             snprintf(resp, sizeof(resp),
-                     "OK ver=0.15.0 enabled=%u hud_open=1 dev=0x0101 "
+                     "OK ver=0.15.3 enabled=%u hud_open=1 dev=0x0101 "
                      "oem_active=%d oem_seen=%d oem_rx=%u rs=1 man_cnt=4 "
                      "rx5201=12 rx5202=6 rx5204=3 err_streak=0 preview=%d "
                      "c01_ok=1 c01=0x001f show_lanes=%u show_street=%u show_distance=%u "
@@ -164,20 +164,45 @@ int main() {
     assert(sinkSt.textIds[chud::kModelMainStatus] == chud::kTidMainOnline);
     assert(sinkSt.textIds[chud::kModelStBridge] == chud::kTidStOnlineOpen);
     assert(sinkSt.textIds[chud::kModelStYield] == chud::kTidStYieldArmed);
-    assert(strstr(sinkSt.dataHud, "v0.15.0 dev=0x0101 OPEN c01=0x001f") != NULL);
-    assert(strstr(sinkSt.dataRgd, "rs=1 man=4 rx=12/6/3 oem=7") != NULL);
+    // Verify simplified UTF-8 status strings (RAM-only vs persistent) and CarPlay rx sum (12+6+3 = 21)
+    assert(strcmp(sinkSt.dataHud, "HUD：v0.15.3 · 内存模式") == 0);
+    assert(strcmp(sinkSt.dataRgd, "CarPlay：已收到 21 条") == 0);
 
-    // Cycle primary color preset: 4 -> 6
+    // Verify UTF-8 -> UTF-16 converter handles ASCII + CJK + middle dot cleanly
+    {
+        unsigned short u16[64];
+        size_t n16 = chud::utf8ToUtf16("HUD：v0.15.3 · 已持久安装", u16, 64);
+        assert(n16 > 10 && u16[0] == 'H' && u16[3] == 0xFF1A && u16[n16] == 0);
+    }
+
+    // Verify persisted install detection toggles label to 已持久安装
+    {
+        char fakeBin[192], fakeUnit[192];
+        snprintf(fakeBin, sizeof(fakeBin), "%s/hud_bridge", tmpDir);
+        snprintf(fakeUnit, sizeof(fakeUnit), "%s/hud-bridge.service", tmpDir);
+        FILE* f1 = fopen(fakeBin, "wb"); assert(f1 != NULL); fclose(f1);
+        FILE* f2 = fopen(fakeUnit, "wb"); assert(f2 != NULL); fclose(f2);
+        snprintf(ctl.persistBinPath, sizeof(ctl.persistBinPath), "%s", fakeBin);
+        snprintf(ctl.persistUnitPath, sizeof(ctl.persistUnitPath), "%s", fakeUnit);
+        ctl.pushModels(sink);
+        assert(strcmp(sinkSt.dataHud, "HUD：v0.15.3 · 已持久安装") == 0);
+        unlink(fakeBin);
+        unlink(fakeUnit);
+    }
+
+    // Cycle primary color preset: 4 (pure white) -> 11 (classic orange) -> 2 (OEM green) -> 4 -> 11
     assert(ctl.handleAction(chud::kActCyclePriPreset, sink) == true);
-    assert(ctl.cfg.primary_color == 6);
-    assert(srv.cfg.primary_color == 6);
-    assert(sinkSt.textIds[chud::kModelBtnPriPreset] == chud::kTidPriPresetBase + 6);
-    assert(sinkSt.textIds[chud::kModelBtnPriStep] == chud::kTidPriStepBase + 6);
-
-    // Step palette: 6 -> 7
-    assert(ctl.handleAction(chud::kActStepPriPalette, sink) == true);
-    assert(ctl.cfg.primary_color == 7);
-    assert(srv.cfg.primary_color == 7);
+    assert(ctl.cfg.primary_color == 11);
+    assert(srv.cfg.primary_color == 11);
+    assert(sinkSt.textIds[chud::kModelBtnPriPreset] == chud::kTidPriPresetBase + 11);
+    assert(ctl.handleAction(chud::kActCyclePriPreset, sink) == true);
+    assert(ctl.cfg.primary_color == 2);
+    assert(srv.cfg.primary_color == 2);
+    assert(sinkSt.textIds[chud::kModelBtnPriPreset] == chud::kTidPriPresetBase + 2);
+    assert(ctl.handleAction(chud::kActCyclePriPreset, sink) == true);
+    assert(ctl.cfg.primary_color == 4);
+    assert(ctl.handleAction(chud::kActCyclePriPreset, sink) == true);
+    assert(ctl.cfg.primary_color == 11);
 
     // Cycle dim color: 3 -> 2 -> 0 (hide)
     assert(ctl.handleAction(chud::kActCycleDimColor, sink) == true);
@@ -212,17 +237,56 @@ int main() {
     assert(ctl2.cfg.enabled == 0);
     assert(ctl2.cfg.show_street == 0);
     assert(ctl2.cfg.layout_mode == HUD_LAYOUT_MINIMAL);
-    assert(ctl2.cfg.primary_color == 7);
+    assert(ctl2.cfg.primary_color == 11);
     assert(ctl2.cfg.dim_color == 0);
+    assert(ctl2.cfg.arc_poly_compat == 0);
+    assert(ctl2.cfgDirty == false);
 
-    // Preview start/stop across distinct per-state raActions (202, 216, 226, 236) and HUD reset
-    assert(ctl.handleAction(chud::kActPreview5s, sink) == true);
+    // Legacy v0.15.1 hud.conf auto-migration: primary_color=6 + arc_poly_compat=1 -> primary_color=4 + arc_poly_compat=0
+    {
+        char legacyDir[160];
+        snprintf(legacyDir, sizeof(legacyDir), "%s/legacy", tmpDir);
+        assert(mkdir(legacyDir, 0755) == 0);
+        char legacyConf[192];
+        snprintf(legacyConf, sizeof(legacyConf), "%s/hud.conf", legacyDir);
+        FILE* lf = fopen(legacyConf, "wb");
+        assert(lf != NULL);
+        fputs("enabled=1\nprimary_color=6\ndim_color=3\narc_poly_compat=1\nforce_ascii=1\n", lf);
+        fclose(lf);
+
+        chud::Controller legCtl;
+        legCtl.resetPaths(legacyDir, sockPath);
+        legCtl.loadFromDisk();
+        assert(legCtl.cfg.primary_color == 4);
+        assert(legCtl.cfg.dim_color == 3);
+        assert(legCtl.cfg.arc_poly_compat == 0);
+        assert(legCtl.cfg.force_ascii == 0);
+        assert(legCtl.cfgDirty == true);
+        legCtl.saveIfDirty();
+        assert(legCtl.cfgDirty == false);
+
+        chud::Controller legCtl2;
+        legCtl2.resetPaths(legacyDir, sockPath);
+        legCtl2.loadFromDisk();
+        assert(legCtl2.cfg.primary_color == 4 && legCtl2.cfg.arc_poly_compat == 0 && legCtl2.cfgDirty == false);
+
+        // Also test primary_color=5 (green pair) -> 2 (OEM green)
+        lf = fopen(legacyConf, "wb");
+        assert(lf != NULL);
+        fputs("primary_color=5\ndim_color=5\narc_poly_compat=1\n", lf);
+        fclose(lf);
+        legCtl2.loadFromDisk();
+        assert(legCtl2.cfg.primary_color == 2 && legCtl2.cfg.dim_color == 2 && legCtl2.cfg.arc_poly_compat == 0 && legCtl2.cfgDirty == true);
+    }
+
+    // Preview start/stop across distinct sub-page raActions (216, 226, 236) and HUD reset
+    assert(ctl.handleAction(chud::kActPreviewContent, sink) == true);
     assert(srv.previewSec == 5);
     assert(sinkSt.textIds[chud::kModelBtnPreview] == chud::kTidPreviewRunning);
     assert(ctl.handleAction(chud::kActPreviewColors, sink) == true);
     assert(srv.previewSec == 0);
     assert(sinkSt.textIds[chud::kModelBtnPreview] == chud::kTidPreviewIdle);
-    assert(ctl.handleAction(chud::kActPreviewContent, sink) == true);
+    assert(ctl.handleAction(chud::kActPreviewLayout, sink) == true);
     assert(srv.previewSec == 5);
     assert(ctl.handleAction(chud::kActPreviewLayout, sink) == true);
     assert(srv.previewSec == 0);
@@ -243,9 +307,9 @@ int main() {
 
     // Simulate hud_bridge restart with reset defaults -> syncStatus detects drift and auto-repushes local cfg
     hud_config_set_defaults(&srv.cfg);
-    assert(srv.cfg.primary_color == 4 && ctl.cfg.primary_color == 7);
+    assert(srv.cfg.primary_color == 4 && ctl.cfg.primary_color == 11);
     ctl.syncStatus(false);
-    assert(srv.cfg.primary_color == 7);
+    assert(srv.cfg.primary_color == 11);
 
     // Background idle timer returns 0 once saved & stable
     ctl.saveIfDirty();

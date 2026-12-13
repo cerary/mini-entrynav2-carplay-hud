@@ -531,7 +531,7 @@ int rgd_state_should_show(const RgdState *st, uint64_t now_ms) {
 
 static uint8_t g_render_pri = HUD_COLOR_WHITE;
 static uint8_t g_render_dim = HUD_COLOR_DIM;
-static int     g_render_arc_compat = 1;
+static int     g_render_arc_compat = 0;
 
 static uint8_t resolve_render_color(uint8_t logical_color) {
     if (logical_color == HUD_COLOR_WHITE) return g_render_pri;
@@ -1591,7 +1591,7 @@ void hud_render_build_frame_ex(const RgdState *st, uint64_t now_ms,
 
     g_render_pri = HUD_COLOR_WHITE;
     g_render_dim = HUD_COLOR_DIM;
-    g_render_arc_compat = 1;
+    g_render_arc_compat = 0;
 
     uint32_t hi = 2166136261u;
     hi = fnv1a_update(hi, &out->icon_poly_count, 1);

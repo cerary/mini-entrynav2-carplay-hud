@@ -50,6 +50,7 @@ public:
     void updateModel(unsigned modelId, bool value);                    // _ZN3bmw9PluginApp11updateModelEjb
     void updateModel(unsigned modelId, const TextID& text);            // _ZN3bmw9PluginApp11updateModelEjRKNS_6TextIDE
     void updateModel(unsigned modelId, const char* text);              // _ZN3bmw9PluginApp11updateModelEjPKc
+    void updateModel(unsigned modelId, const BasicString<unsigned short>& text); // _ZN3bmw9PluginApp11updateModelEjRKNS_11BasicStringItEE
     void addHandler(unsigned actionId, const ActionDelegate& handler);                   // _ZN3bmw9PluginApp10addHandlerEjRKNS_8DelegateIbRKNS_6ParcelEvvvEE
     void addHandler(unsigned stateId, unsigned eventId, const ActionDelegate& handler);  // _ZN3bmw9PluginApp10addHandlerEjjRKNS_8DelegateIbRKNS_6ParcelEvvvEE
     void triggerEvent(unsigned eventId);                               // _ZN3bmw9PluginApp12triggerEventEj

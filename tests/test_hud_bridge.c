@@ -8,6 +8,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
 
 typedef struct {
     uint32_t total_msgs;
@@ -762,20 +763,28 @@ int main(void) {
 
     char ctl_resp[768];
     assert(hud_ctl_handle_line("GET_STATUS\n", ctl_resp, sizeof(ctl_resp), 190100) == 0);
-    assert(strstr(ctl_resp, "OK ver=0.15.1") != NULL);
+    assert(strstr(ctl_resp, "OK ver=0.15.3") != NULL);
     assert(strstr(ctl_resp, "enabled=1") != NULL);
     assert(strstr(ctl_resp, "primary_color=4") != NULL);
+    assert(strstr(ctl_resp, "arc_poly_compat=0") != NULL);
+
+    /* Cutout colors 9/10 must be ignored without applying or dirtying session */
+    g_hud.need_full_restore = 0;
+    assert(hud_ctl_handle_line("SET primary_color=9\n", ctl_resp, sizeof(ctl_resp), 190150) == 0);
+    assert(hud_ctl_handle_line("SET primary_color=10\n", ctl_resp, sizeof(ctl_resp), 190160) == 0);
+    assert(g_cfg.primary_color == 4);
+    assert(g_hud.need_full_restore == 0);
 
     /* SET updates config, forces full restore, and reflects immediately in status */
-    assert(hud_ctl_handle_line("SET primary_color=6 layout_mode=1 show_street=0 oem_yield=0\n",
+    assert(hud_ctl_handle_line("SET primary_color=11 layout_mode=1 show_street=0 oem_yield=0\n",
                                ctl_resp, sizeof(ctl_resp), 190200) == 0);
-    assert(g_cfg.primary_color == 6);
+    assert(g_cfg.primary_color == 11);
     assert(g_cfg.layout_mode == HUD_LAYOUT_SPLIT);
     assert(g_cfg.show_street == 0);
     assert(g_cfg.oem_yield == 0);
     assert(g_hud.need_full_restore == 1);
     assert(g_hud.last_hash == 0);
-    assert(strstr(ctl_resp, "primary_color=6") != NULL);
+    assert(strstr(ctl_resp, "primary_color=11") != NULL);
     assert(strstr(ctl_resp, "layout_mode=1") != NULL);
 
     /* With oem_yield=0, active OEM frame does not suppress CarPlay HUD; re-enabling oem_yield restores hold */
@@ -814,6 +823,52 @@ int main(void) {
     on_most_msg(&c01_msg, NULL);
     assert(hud_ctl_handle_line("GET_STATUS\n", ctl_resp, sizeof(ctl_resp), 192400) == 0);
     assert(strstr(ctl_resp, "c01_ok=1 c01=0x001f") != NULL);
+
+    /* Case 19: hud_ctl_client_send over real AF_UNIX socket (backs --ctl <CMD>) */
+    {
+        char sock_path[96];
+        snprintf(sock_path, sizeof(sock_path), "/tmp/test_hud_ctl_%d.sock", (int)getpid());
+        unlink(sock_path);
+        int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(sfd >= 0);
+        struct sockaddr_un saddr;
+        memset(&saddr, 0, sizeof(saddr));
+        saddr.sun_family = AF_UNIX;
+        snprintf(saddr.sun_path, sizeof(saddr.sun_path), "%s", sock_path);
+        assert(bind(sfd, (struct sockaddr *)&saddr, sizeof(saddr)) == 0);
+        assert(listen(sfd, 2) == 0);
+        int flags = fcntl(sfd, F_GETFL, 0);
+        assert(flags >= 0 && fcntl(sfd, F_SETFL, flags | O_NONBLOCK) == 0);
+        g_ctl_listen_fd = sfd;
+
+        /* Connect, let poll_ctl_socket serve GET_STATUS, and verify client receives response */
+        int pid = (int)fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            char c_resp[768];
+            int rc_cli = hud_ctl_client_send(sock_path, "GET_STATUS", c_resp, sizeof(c_resp));
+            _exit((rc_cli == 0 && strstr(c_resp, "OK ver=0.15.3") != NULL &&
+                   strstr(c_resp, "c01_ok=1 c01=0x001f") != NULL) ? 0 : 1);
+        }
+        int served = 0;
+        for (int tries = 0; tries < 200 && !served; tries++) {
+            struct pollfd pfd;
+            pfd.fd = sfd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            if (poll(&pfd, 1, 10) > 0 && (pfd.revents & POLLIN)) {
+                ctl_accept_and_serve(192500);
+                served = 1;
+            }
+        }
+        assert(served == 1);
+        int status = 0;
+        assert(waitpid(pid, &status, 0) == pid);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        g_ctl_listen_fd = -1;
+        close(sfd);
+        unlink(sock_path);
+    }
 
     printf("test_hud_bridge: ALL TESTS PASSED\n");
     return 0;
