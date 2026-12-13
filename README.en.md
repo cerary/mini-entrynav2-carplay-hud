@@ -4,25 +4,27 @@
 
 > **If this project helped or inspired you, please consider giving it a Star ⭐!**
 >
-> **Sister Project**: Want a native concentric sport instrument cluster on the MINI F56 circular center display (26+ live CDS telemetry metrics including coolant/oil temps, G-force, torque/power, fuel/trip, 0–100 timer & steering angle — no OBD dongle)? Check out **[MINI EntryNav2 JCW Panoramic Sport Gauge (`MINI-EntryNav2-JCW-Gauge`)](https://github.com/cerary/MINI-EntryNav2-JCW-Gauge)** — co-tested long-term alongside this HUD bridge on the same vehicle.
+> **Sister Project**: Want a native concentric sport instrument cluster on the MINI F56 circular center display (26+ live CDS telemetry metrics including coolant/oil temps, G-force, torque/power, fuel/trip, 0–100 timer & steering angle — no OBD dongle)? Check out **[MINI EntryNav2 JCW Panoramic Sport Gauge (`MINI-EntryNav2-JCW-Gauge`)](https://github.com/cerary/MINI-EntryNav2-JCW-Gauge)** — co-tested long-term alongside this HUD bridge and its native settings app (`CarPlayHudApp`) on the same vehicle.
 >
-> **Original Work & Noncommercial License**: All pure-C core code in this repository is 100% original work written from scratch via real-vehicle captures and protocol analysis. Permitted for personal learning, research, and noncommercial use only — **commercial use is strictly prohibited** (see [LICENSE](LICENSE)).
+> **Original Work & Noncommercial License**: All pure-C / C++98 core code in this repository is 100% original work written from scratch via real-vehicle captures and protocol analysis. Permitted for personal learning, research, and noncommercial use only — **commercial use is strictly prohibited** (see [LICENSE](LICENSE)).
 
-Real-time **iPhone CarPlay Route Guidance** (vector turn/roundabout/destination icons, exit angles & junction branches, distance/units, UTF-16BE street names, and lane guidance) rendered onto the factory windshield Head-Up Display of **MINI F-series EntryNav2** head units over MOST `FBlock 0x82 / Inst 0x00` (`HUDTerminal`).
+Real-time **iPhone CarPlay Route Guidance** (vector turn/roundabout/destination icons, exit angles & junction branches, distance/units, UTF-16BE street names, and lane guidance) rendered onto the factory windshield Head-Up Display of **MINI F-series EntryNav2** head units over MOST `FBlock 0x82 / Inst 0x00` (`HUDTerminal`), now paired with a **native MINI center-screen settings PluginApp (`CarPlayHudApp`)** under *MINI Connected Apps* for live in-car toggles, display content, car-calibrated palette selection, layout modes, 5-second windshield previews, and runtime status — no SSH or reboot required.
 
 > **🚗 Vehicle Compatibility Notice**:
-> - All layout geometry, `0x021E` arc calibration, Asia-region `apnl6` OEM speed-camera/nav yield hooks, and `systemd` templates in this repository are **developed and tuned specifically on a 2021 MINI F56 JCW (EntryNav2 ARMv7 Linux 3.12.25 + optical MOST HUD)**.
+> - All layout geometry, `0x021E` arc calibration, optical palette calibration, Asia-region `apnl6` OEM speed-camera/nav yield hooks, native `CarPlayHudApp` PluginApp, and `systemd` templates in this repository are **developed and verified on a 2021 MINI F56 JCW (EntryNav2 ARMv7 Linux 3.12.25 + optical MOST HUD)**.
 > - Other BMW / MINI EntryNav2 head units (especially EU/US `EBNavigation`, non-MOST HUD variants, or different firmware revisions) may differ in service names or HUD behavior — **always verify in RAM-only `/tmp` mode first**.
 >
-> This repository contains only the pure-C head-unit core (`carplay-shim.so`, `apnl6-hud-shim.so`, `hud_bridge`, `hud_probe`, `rgd_listen`, renderer, unit tests, and `systemd` templates). It excludes the Android companion APK and proprietary head-unit libraries.
+> This repository contains only the head-unit core (`carplay-shim.so`, `apnl6-hud-shim.so`, `hud_bridge`, `hud_probe`, `rgd_listen`, `obd_probe`, renderer, native settings PluginApp under `plugin-app/`, unit tests, and deployment templates). It excludes the Android companion APK and proprietary head-unit libraries.
 >
 > **⚠️ Prerequisites (Read First)**:
-> - Everything in this repository (extracting head-unit libraries for cross-linking, uploading binaries, injecting `carplay-shim.so`, and managing `systemd` units) **strictly assumes your EntryNav2 head unit already has `root` SSH access enabled over ENET** (alongside working CarPlay and the factory optical MOST HUD).
+> - Everything in this repository (extracting head-unit libraries for cross-linking, uploading binaries, injecting `carplay-shim.so`, installing `CarPlayHudApp`, and managing `systemd` units) **strictly assumes your EntryNav2 head unit already has `root` SSH access enabled over ENET** (alongside working CarPlay and the factory optical MOST HUD).
 > - **Due to OEM copyright, security, and compliance considerations, this repository does NOT provide any methods, tools, keys, or guides for unlocking or enabling `root` SSH access on the head unit.** Without existing `root` SSH access to your head unit, you cannot deploy this project.
 
 ---
 
 ## 1. Real-Vehicle Photos & Vector Render Showcase
+
+### 1. Optical Windshield HUD & Vector Render Showcase
 
 | Optical HUD Close-Up (CJK + Distance + Arrow) | Center CarPlay Navigation Sync | Cockpit View (HUD + Cluster + Center) |
 | :---: | :---: | :---: |
@@ -31,6 +33,16 @@ Real-time **iPhone CarPlay Route Guidance** (vector turn/roundabout/destination 
 ![EntryNav2 HUD Vector Render Showcase](docs/hud_render_showcase.png)
 
 *Rasterized directly from real `0x021D` polygon and `0x021E` circle/arc draw commands emitted by `hud_render.c` — zero static bitmap assets.*
+
+### 2. Native Center-Screen Settings App (`CarPlayHudApp`)
+
+Installing the optional `CarPlayHudApp` PluginApp adds a native **`CarPlay HUD`** entry under **MINI Connected Apps → Smartphone Apps** (with a custom monochrome pop-up HUD icon sitting cleanly alongside `MINI Stats` and `JCW Gauge`). Every setting applies immediately to the live HUD and persists across reboots:
+
+| MINI Connected Apps Menu (Coexisting with `JCW Gauge`) | Home Screen (Master Toggle, Submenus & Live Status) | Display Content (4 Toggles + 5s Windshield Preview) |
+| :---: | :---: | :---: |
+| ![MINI Connected Apps Entry](docs/realcar_hud_app_menu.jpg) | ![CarPlay HUD Home Screen](docs/realcar_hud_app_main.jpg) | ![Display Content Settings](docs/realcar_hud_app_content.jpg) |
+| **Display Colors (Car-Calibrated Palette + 5s Preview)** | **Display Layout (Composite / OEM Split / Minimal)** | **Status & Maintenance (Live State & Packet Count)** |
+| ![Display Colors Settings](docs/realcar_hud_app_colors.jpg) | ![Display Layout Settings](docs/realcar_hud_app_layout.jpg) | ![Status & Maintenance Page](docs/realcar_hud_app_status.jpg) |
 
 ---
 
@@ -44,12 +56,12 @@ The input is **Apple iAP2 Route Guidance**; the output is the **native EntryNav2
 
 ### 2. Native Optical MOST HUD Vector Rendering (Verified Against OEM Libraries)
 Verified against factory `libVMostAdapter.so`, `libvmostclient.so.1.6.0`, and `libvmostcpp.so.1.6.0`, `hud_render.c` emits native `HUDTerminal` (`FBlock 0x82 / Inst 0x00`, `MHP 0xF1/0x05`) drawing primitives with zero bitmap assets:
-- **Continuous-Angle Turns & Junction Context**: Smooth circular-fillet turns rotated by exact `ExitAngle`, paired with `Open V-Chevron` arrowheads and dimmed (`HUD_COLOR_DIM = 3`) `JunctionElementAngles[]` non-navigated branches.
+- **Continuous-Angle Turns & Junction Context**: Smooth circular-fillet turns rotated by exact `ExitAngle`, paired with `Open V-Chevron` arrowheads and dimmed (`HUD_COLOR_DIM = 3` by default; recolorable or hideable via the in-car settings app) `JunctionElementAngles[]` non-navigated branches.
 - **Hardware `0x021E` Arcs & Seamless `0x021D` Polygons**: Aligns strictly with EntryNav2's verified `0x021E` coordinates (`0 = 3 o'clock counter-clockwise`, `0.1°` units) for turn fillets, roundabout base rings (`HUD_CIRCLE_FULL`) and active arcs, U-turn arches, tangent-matched **S-curves** (`HUD_CIRCLE_ARC`) on highway lane changes / offset arrivals, and solid arrival markers (`HUD_CIRCLE_FILLED`), paired with `0x021D` polygons (38–58 vertices verified cleanly on hardware).
-- **Lane guidance**: `0x5204` supplies each lane’s position, status and branch angles, composited into the top `27px` band of `1.GuidingIcon`. White marks usable or preferred directions; grey preserves the alternatives. The strip is not cropped from the CarPlay video.
+- **Three Selectable Display Layouts & Lane Guidance**: Switch live between **Composite** (default — `0x5204` lanes enlarged ~1.6× into the top `27px` band of `1.GuidingIcon` aligned with the distance readout), **OEM Split** (dedicated `1.LaneGuidance` strip + full-height `72px` arrow), and **Minimal Arrow** (maneuver arrow + distance only).
 - **OEM `DestinationMan`-Style Arrival**: Mirrors `libVMostAdapter.so` (`GI: DestinationMan`), combining a native `0x021E HUD_CIRCLE_FILLED` dot with an upward arrow for `ManeuverType = 10/12/24/25/27` (including left/right S-curves) and a `RouteState = 2 (Arrived)` fallback that hides stale lane strips and prioritizes `DestinationName`.
 - **Native CJK / UTF-16BE Text Encoding**: Implements `libvmostcpp.so.1.6.0` `writeMOSTString` (`0x01` for pure ASCII, `0x00` + **UTF-16 Big-Endian** + `0x0000` for CJK/non-ASCII), displaying Chinese street and destination names natively on the OEM HUD.
-- **Event-driven refresh & HW-ACK OEM preemption**: `hud_bridge` compares split `FNV-1a` hashes (`icon_hash`/`lane_hash`/`content_hash`) and double-buffers canvases with zero idle MOST keepalive traffic. A transient no-route state has a 2.5-second debounce; optional `apnl6-hud-shim.so` drives **hardware-ACK OEM preemption and clean shared-frame yielding** (selectively hiding stale CarPlay distance/unit/lane widgets and the unused double-buffered icon slot when OEM alerts reuse `TopFrame`, then restoring the full frame within `60 ms` of the `0x0C/0x0D` hardware ACK once OEM clears); post-open HUD errors back off for 5 seconds.
+- **Event-Driven Refresh & HW-ACK OEM Preemption**: `hud_bridge` compares split `FNV-1a` hashes (`icon_hash`/`lane_hash`/`content_hash`) and double-buffers canvases with zero idle MOST keepalive traffic. A transient no-route state has a 2.5-second debounce; optional `apnl6-hud-shim.so` drives **hardware-ACK OEM preemption and clean shared-frame yielding** (selectively hiding stale CarPlay distance/unit/lane widgets and the unused double-buffered icon slot when OEM alerts reuse `TopFrame`, then restoring the full frame within `60 ms` of the `0x0C/0x0D` hardware ACK once OEM clears); post-open HUD errors back off for 5 seconds.
 
 ---
 
@@ -65,7 +77,8 @@ Verified against factory `libVMostAdapter.so`, `libvmostclient.so.1.6.0`, and `l
 | **OEM HUD Target** | Optical MOST bus `FBlock 0x82` (`HUDTerminal`), `Inst 0x00` (auto-discovered via `0xFFFF`, `Dev 0x0101` on F56) |
 | **HUD Surfaces** | `TopFrame` container + `Distance` / `Unit` / `ComingStreet` text areas + `1.GuidingIcon` (`120×72`, double-buffered) + `1.LaneGuidance` (`184×17`, double-buffered) |
 | **CarPlay Service** | Cinemo `/usr/local/bin/CARPLAY` (`User=carplay` UID `1081`, `WatchdogSec=75`, `/var/run/vmost_sockstream`) |
-| **Persistence Note** | `/var/local` (`/dev/mmcblk0p2`) is mounted `noexec,nosuid,nodev` and cannot execute binaries; persistent installs must use a dedicated directory (e.g., `/opt/hud-port/`) and `/etc/systemd/system/` |
+| **Native HMI Plugin** | EntryNav2 `HmiMain3D` + `/opt/hmi/data/ro/Plugins/CarPlayHudApp` (C++98 `bmw::PluginApp`, zero background polling) |
+| **Persistence Note** | `/var/local` (`/dev/mmcblk0p2`) is mounted `noexec,nosuid,nodev` (ideal for `/var/local/data/CarPlayHudApp/hud.conf`, cannot execute binaries); persistent binaries must use a dedicated directory (e.g., `/opt/hud-port/`) and `/etc/systemd/system/` |
 
 ---
 
@@ -82,18 +95,19 @@ Verified against factory `libVMostAdapter.so`, `libvmostclient.so.1.6.0`, and `l
 ┌───────────────────┐     MOST 0x82/0x00 + MHP (0xF1/0x05)        ┌──────────────────────────────┐
 │  OEM Optical HUD  │ ◄────────────────────────────────────────── │  hud_bridge + hud_render.c   │
 │ (FBlock 0x82/00)  │   /var/run/vmost_sockstream (libvmostclient)│  (State machine + vector/arc)│
-└───────────────────┘                                             └──────────────▲───────────────┘
-                                                                                 │ /tmp/hud_oem_obs.sock
-                                           (Optional, Asia nav cars only)        │ TopFrame/TopFrame2 vis
-                                                                  ┌──────────────┴───────────────┐
-                                                                  │  /opt/navi/asia_navi/apnl6   │
-                                                                  │  + LD_PRELOAD apnl6-hud-shim │
-                                                                  └──────────────────────────────┘
+└───────────────────┘                                             └────▲──────────────────▲──────┘
+                                                                       │                  │
+              (Optional, Asia nav cars)     /tmp/hud_oem_obs.sock ─────┘                  │ /tmp/hud_ctl.sock (non-blocking)
+              ┌───────────────────────────────┐                                           │ + /var/local/data/.../hud.conf
+              │  /opt/navi/asia_navi/apnl6    │                    ┌──────────────────────┴──────────────┐
+              │  + LD_PRELOAD apnl6-hud-shim  │                    │  HmiMain3D + CarPlayHudApp (opt.)   │
+              └───────────────────────────────┘                    │  (Native center-screen PluginApp)   │
+                                                                   └─────────────────────────────────────┘
 ```
 
-### Why the two-process split (`carplay-shim.so` + `hud_bridge`)?
-- `/usr/local/bin/CARPLAY` runs as unprivileged `User=carplay` (UID `1081`) under `WatchdogSec=75`. Blocking the Cinemo iAP2 RX thread or calling MOST directly from inside `CARPLAY` risks triggering watchdog resets.
-- `carplay-shim.so` handles component advertisement, subscription and packet copying. The receive thread uses `pthread_mutex_trylock`: a busy lock or full queue drops that copy rather than waiting for the HUD. A worker forwards copies via non-blocking Unix datagrams, so a stopped or restarting bridge does not make the head unit’s CarPlay receive callback wait for MOST.
+### Why the three-way split (`carplay-shim.so` + `hud_bridge` + `CarPlayHudApp`)?
+- **Isolating `CARPLAY`**: `/usr/local/bin/CARPLAY` runs as unprivileged `User=carplay` (UID `1081`) under `WatchdogSec=75`. `carplay-shim.so` only copies packets into a `pthread_mutex_trylock` ring buffer and forwards them asynchronously over non-blocking Unix datagrams, so a stopped or restarting bridge never stalls CarPlay.
+- **Isolating `HmiMain3D`**: The native settings app `CarPlayHudApp` runs inside the head unit's main UI process `HmiMain3D`. It **never touches the MOST bus and never runs background polling timers**: user actions atomically persist `/var/local/data/CarPlayHudApp/hud.conf` and send short-timeout non-blocking commands over `/tmp/hud_ctl.sock`. Even if `hud_bridge` is offline, settings can still be edited and saved safely.
 
 ---
 
@@ -101,24 +115,48 @@ Verified against factory `libVMostAdapter.so`, `libvmostclient.so.1.6.0`, and `l
 
 ```text
 hud-port/
-├── build.sh                          # Zig cross-compilation + host unit tests + asset & ELF ABI check
-├── docs/                             # Real-vehicle photos and vector render showcase
+├── build.sh                          # Zig cross-build + all host tests + asset/ABI check + PluginApp tar
+├── docs/                             # Real-vehicle HUD & settings app photos + vector render showcase
 ├── include/
 │   ├── iap2_rgd.h                    # iAP2 0x1D01 / 0x5200..0x5204 TLV constants & BE helpers
 │   ├── vmost_api.h                   # EntryNav2 libvmostclient.so.1 structs & 0x82 HUDTerminal IDs
+│   ├── hud_config.h                  # Shared runtime config, car-calibrated palette rules & hud.conf I/O
 │   ├── hud_render.h                  # RgdState state machine, polygon & text frame definitions
-│   └── hud_oem_obs.h                 # apnl6-hud-shim.so -> hud_bridge OEM Frame preemption protocol
+│   ├── hud_oem_obs.h                 # apnl6-hud-shim.so -> hud_bridge OEM Frame preemption protocol
+│   └── obd_proto.h                   # Read-only dual-channel OBD protocol header (HSFZ + MOST 0x06/0xF0)
 ├── src/
 │   ├── carplay_shim.c                # Non-blocking LD_PRELOAD iAP2 hook for CARPLAY (COM refcounted)
 │   ├── apnl6_shim.c                  # Read-only Asia-nav apnl6 observer (TopFrame/TopFrame2 alerts)
-│   ├── hud_bridge.c                  # Main MOST/MHP session daemon, OEM yield & diff renderer
-│   ├── hud_render.c                  # iAP2 state machine, hardware arcs, polygons and UTF-16BE text
+│   ├── hud_bridge.c                  # Main MOST/MHP daemon, OEM yield, live ctl server & --ctl CLI
+│   ├── hud_render.c                  # iAP2 state machine, 3 layouts, hardware arcs/polygons & UTF-16BE
 │   ├── hud_probe.c                   # Read-only MOST 0x82/0x00 probe, 8s draw test, 0x0C01 & --stream-logs
-│   └── rgd_listen.c                  # Live /tmp/carplay_rgd.sock iAP2 decoder (--redact supported)
+│   ├── rgd_listen.c                  # Live /tmp/carplay_rgd.sock iAP2 decoder (--redact supported)
+│   ├── obd_proto.c                   # HSFZ / MOST diagnostic codec
+│   └── obd_probe.c                   # Read-only dual-channel (HSFZ + MOST) diagnostic probe utility
+├── plugin-app/                       # Native EntryNav2 center-screen settings PluginApp (CarPlayHudApp)
+│   ├── src/
+│   │   ├── bmw_framework.hpp         # Minimal C++98 EntryNav2 AppFramework / BasicString<uint16_t> ABI
+│   │   ├── hud_app_ids.hpp           # Single source of truth for state/action/model/text/coexistence IDs
+│   │   ├── hud_storage.hpp           # Atomic hud.conf persistence + 3-crash app-guard + app.disable
+│   │   ├── hud_ctl_client.hpp        # Non-blocking AF_UNIX /tmp/hud_ctl.sock client for HmiMain3D
+│   │   └── carplay_hud_app.cpp       # 5-screen native RHMI settings app, dirty-diff cache & focus refresh
+│   ├── res/
+│   │   └── make_icon.py              # Procedural 63×54 monochrome MINI F56 pop-up HUD icon generator
+│   ├── toolchain/
+│   │   ├── hud_app_resources.py      # Builds ui_description.xml / text_zh.zip / images.zip RHMI bundle
+│   │   └── hud_app_arm.py            # Zig ARMv7 build + offline dynamic ABI verifier + CarPlayHudApp.tar
+│   ├── package/
+│   │   ├── install.sh                # On-unit PluginApp installer (linker pre-check, sync & ro remount)
+│   │   └── uninstall.sh              # On-unit PluginApp uninstaller (--purge removes hud.conf)
+│   └── tests/
+│       ├── test_hud_app_host.cpp     # Host C++98 unit tests (state machine, storage, guard, UTF-16)
+│       └── test_hud_app_resources.py # RHMI bundle structure, ID consistency & icon verification
 ├── tests/
-│   ├── test_hud_render.c             # Host-side unit tests for renderer & iAP2 state (-Wall -Wextra -Werror)
-│   ├── test_hud_bridge.c             # Host-side scheduler/protocol/preemption unit tests (16 cases)
+│   ├── test_hud_render.c             # Host unit tests for renderer, layouts, palette & iAP2 state
+│   ├── test_hud_bridge.c             # Host unit tests for scheduler, ctl protocol & OEM preemption
+│   ├── test_obd_probe.c              # Host unit tests for OBD protocol parsing
 │   └── check_diagnostic_assets.py    # Build-time ELF verifier (blocks file-log APIs & spy hooks)
+├── deploy/                           # One-click deployment scripts (try-ram.sh / install.sh / uninstall.sh)
 └── systemd/
     ├── hud-bridge.service            # Standalone systemd unit for RAM-only (/tmp) testing (multi-user.target)
     ├── hud-bridge-persist.service    # Persistent systemd unit (/opt/hud-port, multi-user.target)
@@ -136,113 +174,136 @@ hud-port/
 Injected via `LD_PRELOAD` into `/usr/local/bin/CARPLAY` (verifies `/proc/self/exe` in `pthread_once` init and all exported hooks so it activates strictly inside `CARPLAY`):
 - **Hooked Symbols** (verified on EntryNav2 `202005181837` `libNmeSDK.so` / `libNmeBaseClasses.so`):
   - `CinemoCreateIAP`: captures `ICinemoIAP*` and holds a proper COM reference via native `ICinemoIAP_AddRef` / `ICinemoIAP_Release` under a mutex (releasing the previous reference on reconnect), eliminating use-after-free crashes if CarPlay disconnects/reconnects mid-timer.
-  - `NmeIAP2Message::Encode(NmeArray<uint8_t>&)`: intercepts `0x1D01` (`IdentificationInformation`) and injects:
-    - `0x0006 MessagesSentByAccessory`: `0x5200` (`StartRouteGuidanceUpdates`), `0x5203` (`StopRouteGuidanceUpdates`);
-    - `0x0007 MessagesReceivedFromDevice`: `0x5201`, `0x5202`, `0x5204`;
-    - `0x001E RouteGuidanceDisplayComponent` (parses the existing `ComponentID` if `0x001E` is already present, or assigns a unique `ComponentID` and advertises road/maneuver capacities plus `MaxLaneGuidanceStorageCapacity = 8`).
-  - `NmeIAP2Message::Decode(const uint8_t*, int)`: captures `0x1D02`, `0x1D03`, and all `0x52xx` messages:
-    - Upon `0x1D02 IdentificationAccepted`, drives `ICinemoIAP_StartRouteGuidanceUpdates(iap, 1, &comp_id)` from a non-blocking `CLOCK_MONOTONIC` state machine (up to 3 retries + one 2.5s refresh if no `0x52xx` arrives) without ever stalling ring-buffer draining.
-    - Copies raw iAP2 packets into a **32-slot × 4096B `pthread_mutex_trylock` ring buffer**, drained by a background thread over `/tmp/carplay_rgd.sock` so the RX thread never blocks.
+  - `NmeIAP2Message::Encode(NmeArray<uint8_t>&)`: intercepts `0x1D01` (`IdentificationInformation`) and injects `0x0006` (`0x5200/0x5203`), `0x0007` (`0x5201/0x5202/0x5204`), and `0x001E RouteGuidanceDisplayComponent` (reusing existing `ComponentID` if present or assigning a unique ID with `MaxLaneGuidanceStorageCapacity = 8`).
+  - `NmeIAP2Message::Decode(const uint8_t*, int)`: captures `0x1D02`, `0x1D03`, and all `0x52xx` messages; drives `ICinemoIAP_StartRouteGuidanceUpdates` from a non-blocking `CLOCK_MONOTONIC` state machine upon `0x1D02` and forwards raw packets via a **32-slot × 4096B `pthread_mutex_trylock` ring buffer** to `/tmp/carplay_rgd.sock`.
 
-#### 2. [`src/hud_render.c`](src/hud_render.c) & [`include/hud_render.h`](include/hud_render.h)
-A pure-C state machine generates maneuver and lane graphics from navigation data. The frame consists of polygons, arcs and text; there are no bitmap icons.
-- **State Machine & Debounce**:
-  - Active on `route_state` `1/2/5/6` and `3/4` when maneuvers exist;
-  - `2500ms` reroute debounce (`REROUTE_DEBOUNCE_MS`) prevents flickering or premature maneuver cache wipes during brief `route_state=0` transitions; `0x5203` clears immediately;
-  - Filters out `0xFFFFFFFF` sentinel distance values and formats both metric (`m`/`km`) and imperial (`ft`/`yd`/`mi`) units.
-- **Vector polygons and native `0x021E` arcs (`HUD_MAX_POLY_PTS = 64`)**:
-  - Verified against factory `libVMostAdapter.so` (`0x021D ImageAddPolygon` accepts a `uint8_t` point count up to 255, and `0x021E ImageAddCircle` draws hardware circles/arcs); EntryNav2 renders 38–58 vertex solid polygons cleanly with zero `[HUD_ERR]`.
-  - **Turns**: a constant-radius hardware arc joins the entry and exit segments. The radius and tangent points adapt to the exit angle; `JunctionElementAngles[]` supplies the dim side roads.
-  - **U-turns**: two straight stems meet a 180° `0x021E` upper arc. Left and right U-turns mirror the stems; the arc runs across the top from 3 to 9 o’clock in both cases.
-  - **Roundabouts**: the grey full ring and unused exits are drawn first, then the white entry stem, selected arc, exit stem and open chevron. `ExitAngle` selects the exit; `DrivingSide` selects which way around the ring to draw.
-  - **Highway Lane Changes (`52/53`) & Destination Arrival (`10/12/24/25/27` / `route_state=2`)**: dual-arc `0x021E HUD_CIRCLE_ARC` S-curves for smooth lateral transitions, paired with OEM `GI: DestinationMan` styling (`0x021E HUD_CIRCLE_FILLED` dot + upward arrow).
-- **Lane guidance (composited in top `27px` of `1.GuidingIcon`)**:
-  - Parses `0x5204` lanes (`position`, `status` 0/1/2, multiple `angles[]`, `highlighted_angle`) with fallback rendering if `0x0012 lane_guidance_showing` is omitted.
-  - When lane guidance is active, enlarges the lane strip (~1.6× taller) into the top `27px` band of `1.GuidingIcon` (`120×72`) aligned horizontally with the distance readout, and scales/lowers the maneuver arrow into the bottom `45px` band; fits up to 5 lanes directly in the `120px` width or a 4-lane window around usable/preferred lanes with `0x021E` ellipsis dots.
-- **MOST String Encoding & Sanitization**:
-  - `sanitize_street_text()` strips non-BMP emoji, collapses newlines/control chars, and caps strings at 24 characters; ignores empty road/destination delta packets and clears stale maneuver/lane caches when switching nav apps (`Apple Maps <-> Amap`) or starting a shorter route.
-  - `hud_encode_most_string()`: `0x01` + 8-bit bytes + `0x00` for pure ASCII; `0x00` + **UTF-16 Big-Endian** + `0x0000` for CJK / non-ASCII (verified against `libvmostcpp.so.1.6.0` `writeMOSTString`).
+#### 2. [`src/hud_render.c`](src/hud_render.c), [`include/hud_render.h`](include/hud_render.h) & [`include/hud_config.h`](include/hud_config.h)
+Pure-C state machine and vector renderer driven dynamically by `HudConfig` (loaded from `/var/local/data/CarPlayHudApp/hud.conf` or updated live over `/tmp/hud_ctl.sock`):
+- **State Machine & Debounce**: Active on `route_state` `1/2/5/6` and `3/4` when maneuvers exist; `2500ms` reroute debounce (`REROUTE_DEBOUNCE_MS`); `0x5203` clears immediately; filters `0xFFFFFFFF` sentinel distances and formats metric/imperial units.
+- **Vector Polygons & Native `0x021E` Arcs (`HUD_MAX_POLY_PTS = 64`)**: Supports continuous-angle turns with dimmed junction branches, left/right U-turns, `DrivingSide`-aware roundabouts, dual-arc S-curves for highway lane changes, and OEM `DestinationMan`-style solid arrival markers; defaults to native smooth `0x021E` hardware arcs (`arc_poly_compat = 0`), car-verified across all selectable primary colors.
+- **Car-Calibrated Optical Palette (`hud_config.h`)**: Validated slot-by-slot against MINI F56 hardware and `apnnavc`; rejects invisible cutout slots `0x09`/`0x0A`, exposing high-contrast primary choices (`Pure White 0x04` / `Classic Orange 0x0B` / `OEM Green 0x02`) and secondary/dim choices (`Grey 0x03` / `OEM Green 0x02` / `Hide 0x00`).
+- **Three Display Layouts**:
+  - `HUD_LAYOUT_COMPOSITE` (default): enlarges `0x5204` lanes ~1.6× into the top `27px` band of `1.GuidingIcon` (`120×72`), scaling the maneuver arrow into the bottom `45px`;
+  - `HUD_LAYOUT_SPLIT`: routes lanes to the dedicated `1.LaneGuidance` (`184×17`) strip with a full `72px` maneuver arrow below;
+  - `HUD_LAYOUT_MINIMAL`: hides lanes and displays a full `72px` maneuver arrow + distance.
+- **MOST String Encoding & Sanitization**: `sanitize_street_text()` strips non-BMP emoji, collapses newlines, and caps strings at 24 characters; `hud_encode_most_string()` outputs `0x01` for pure ASCII and `0x00` + **UTF-16 Big-Endian** + `0x0000` for CJK/non-ASCII.
 
 #### 3. [`src/hud_bridge.c`](src/hud_bridge.c) → `hud_bridge`
-- Connects to `/var/run/vmost_sockstream` via `vmostConnect(..., use_glib_mainloop=0)` (`poll()`-driven) and binds `/tmp/carplay_rgd.sock` (`chmod 0666` for UID `1081`), plus `/tmp/hud_log.sock` and `/tmp/hud_log_ingest.sock` (64 KB ring buffer) for live log streaming via `hud_probe --stream-logs`.
-- Opens an MHP session (`0xF1/0x05`, `func=0x0000`, `op=0x0C`), creates and binds via factory `0x022B` format `TopFrame` (`0x08`), `Distance`/`Unit`/`ComingStreet` (`0x01`), `1.GuidingIcon`/`2.GuidingIcon` (`0x04`), and `1.LaneGuidance`/`2.LaneGuidance` (`0x04`) on `0x82/0x00`, using factory `apnnavc` `op=0x08` (`START_RESULT`) for draw and visibility commands (`0x0204`/`0x020E`/`0x0219`/`0x021B`/`0x021C`/`0x021D`/`0x021E`/`0x0220`).
-- **Split-Hash Diff Rendering**: Splits `icon_hash` and `lane_hash` from `content_hash` so routine distance countdown ticks update only `Distance`/`Unit` text without re-uploading or flickering the `1.GuidingIcon` vector canvas.
-- **Event-Driven Rendering & HW-ACK OEM Preemption**:
-  - Pairs with `apnl6-hud-shim.so` over `/tmp/hud_oem_obs.sock` to observe factory `apnl6` top-level `TopFrame`/`TopFrame2` (speed-camera alerts)/`TopFrame3` visibility, child widget touches, and `vmostd` hardware ACKs: when an OEM alert reuses shared `TopFrame`, selectively hides stale CarPlay distance/unit/lane widgets and the unused icon buffer (leaving OEM text and active icon untouched), then restores the full CarPlay frame within `60 ms` of the OEM clear hardware ACK (and runs standalone on cars without factory navigation);
-  - Zero idle keepalive traffic or polling; a post-open HUD `Error` or `ErrorAck` releases the session and pauses retries for five seconds to give factory navigation room.
-  - `--test-lanes` displays a test frame for eight seconds, then releases the session. In normal guidance mode, `[RGD]` logs state changes and packet counts without street names.
+- Connects to `/var/run/vmost_sockstream` (`poll()`-driven) while listening on `/tmp/carplay_rgd.sock` (CarPlay RGD), `/tmp/hud_oem_obs.sock` (`apnl6` OEM alerts), `/tmp/hud_ctl.sock` (live settings & CLI control), and `/tmp/hud_log.sock` (64 KB stream-only ring buffer).
+- Loads `/var/local/data/CarPlayHudApp/hud.conf` on startup and applies live `SET` / `PREVIEW` / `RESET_HUD` / `RESET_DEFAULTS` requests immediately (triggering a 5-second full-feature windshield preview on demand, or releasing the MOST HUD session immediately when disabled).
+- Includes a built-in **`hud_bridge --ctl <CMD>`** POSIX `AF_UNIX` client (works cleanly on EntryNav2's minimal BusyBox without `nc -U`) for issuing `STATUS` / `GET` / `SET` / `PREVIEW` / `RESET_HUD` over SSH.
+- Uses split `FNV-1a` hash diff rendering and hardware-ACK driven `apnl6` shared-`TopFrame` yielding with `60 ms` restore.
 
 #### 4. [`src/apnl6_shim.c`](src/apnl6_shim.c) → `apnl6-hud-shim.so` (Optional, Asia-Nav OEM Preemption)
-Read-only `LD_PRELOAD` observer (never alters factory MOST messages, spawns no threads, writes no files; activates only inside `/opt/navi/asia_navi/apnl6` with `pthread_once` init):
-- Watches outgoing `0x0200 CCreateInstance (type == 0x08 HUD_TYPE_FRAME)` and `0x0201 CGetInstance ("TopFrame*")` plus `ResultAck` replies to learn exact top-level OEM Frame `InstanceID`s (`TopFrame`, `TopFrame2` speed-camera warnings, `TopFrame3` junction views) in bounded self-cleaning tables, ignoring child widgets;
-- Emits non-blocking datagrams to `/tmp/hud_oem_obs.sock` after invoking real `vmostMostMsgSend()` when top-level OEM Frames toggle (`0x0204`), switch (`0x020E`), or release (`0x0203`), when shared child widgets are cleared/written (`0x0204(vis=0)`/`0x0210`/`0x0220`), and forwards `vmostd` `0x0C/0x0D/0x0F` hardware ACKs received by `apnl6`, enabling race-free selective yielding and fast restore; cars without factory navigation do not need this library.
+Read-only `LD_PRELOAD` observer (never alters factory MOST messages, spawns no threads, writes no files; activates only inside `/opt/navi/asia_navi/apnl6`):
+- Automatically learns exact top-level OEM Frame `InstanceID`s (`TopFrame`, `TopFrame2` speed-camera warnings, `TopFrame3` junction views) from `0x0200 CCreateInstance (type == 0x08)` / `0x0201 CGetInstance ("TopFrame*")` and `ResultAck` replies;
+- Emits non-blocking datagrams to `/tmp/hud_oem_obs.sock` after invoking real `vmostMostMsgSend()` for top-level Frame toggles, shared child widget touches, and `vmostd` `0x0C/0x0D/0x0F` hardware ACKs; cars without factory navigation do not need this library.
 
-#### 5. [`src/hud_probe.c`](src/hud_probe.c) & [`src/rgd_listen.c`](src/rgd_listen.c)
-- `hud_probe`: diagnostic tool for inspecting MOST own address, `MPR`, auto-discovering `0x82/0x00` logical device address (`--status` / `--probe-read` / `--test-draw`, including a read-only `0x0C01 CHUDSelection` bitmask query during `--test-draw`), and streaming live bridge/shim logs (`--stream-logs`).
-- `rgd_listen`: standalone decoder for `/tmp/carplay_rgd.sock` (`--redact` hides street and destination names). It binds the same receive address as `hud_bridge`; do not run the two receivers together.
+#### 5. [`plugin-app/`](plugin-app/) → `CarPlayHudApp` (Native Center-Screen Settings PluginApp, Optional)
+A native C++98 EntryNav2 `bmw::PluginApp` running inside `HmiMain3D` so drivers can configure the HUD directly from the MINI circular display without SSH or a phone:
+- **Safety & Architecture**:
+  - **100% Native MINI RHMI Controls**: Matches stock lists, checkboxes, dividers, and button navigation feel;
+  - **Zero MOST I/O & Zero Driving Poll**: Never links `libvmost*` and runs no background polling timer; refreshes only on screen focus or user actions via short-timeout non-blocking `/tmp/hud_ctl.sock`, with a dirty-diff cache to skip redundant UI updates;
+  - **Native UTF-16 CJK Status Rows**: Because EntryNav2's `PluginApp::updateModel(id, const char*)` interprets narrow strings as Latin-1, dynamic CJK status rows (`HUD：v0.15.3 · 已持久安装`, `CarPlay：已收到 N 条`) use the factory UTF-16 `bmw::BasicString<unsigned short>` overload (`_ZN3bmw9PluginApp11updateModelEjRKNS_11BasicStringItEE`);
+  - **Crash Guard & Multi-Plugin Coexistence**: Built-in `app-guard` 3-crash auto-disable circuit breaker and `/var/local/data/CarPlayHudApp/app.disable` kill-switch; dedicated non-overlapping IDs (`connector=213`, `focus=32754`, `weight=215`, `image=57001`) coexist cleanly alongside `EntryAad` (`210`) and `JCW Gauge` (`211`).
+- **5 Screens & Features**:
+  1. **Menu Entry & Home (`CarPlay HUD`)**: Appears under *MINI Connected Apps → Smartphone Apps* with a procedurally generated `63×54` monochrome MINI F56 pop-up HUD icon; offers the **master projection toggle**, 4 submenu entries, and live bridge status.
+  2. **Display Content**: Individual checkboxes for **Multi-Lane Guidance**, **Road Name**, **Distance & Units**, and **OEM Alert / Nav Yield**, plus an in-page **5-Second Windshield Preview**.
+  3. **Display Colors**: Car-calibrated optical presets cycling **Primary Arrow (`Pure White` / `Classic Orange` / `OEM Green`)** and **Side Road / Dim Lane (`Grey` / `OEM Green` / `Hide`)**, with an in-page **5-Second Windshield Preview**.
+  4. **Display Layout**: Radio-style selection among **Composite (Top Lanes + Bottom Arrow)**, **OEM Split (Dedicated Lane Strip + Full-Height Arrow)**, and **Minimal Arrow (Turn Arrow + Distance Only)**, with an in-page **5-Second Windshield Preview**.
+  5. **Status & Maintenance**: Live bridge state, OEM yield state, HUD version + persistent/RAM mode, and live CarPlay packet counter, plus **Refresh Status**, **Reset HUD Session**, and **Restore Defaults**.
+
+#### 6. Diagnostic & Control Utilities ([`hud_probe`](src/hud_probe.c), [`rgd_listen`](src/rgd_listen.c), [`obd_probe`](src/obd_probe.c))
+- `hud_probe`: inspects MOST own address, `MPR`, auto-discovers `0x82/0x00` (`--status` / `--probe-read` / `--test-draw`, including read-only `0x0C01 CHUDSelection`), and streams live logs via `--stream-logs`.
+- `rgd_listen`: standalone decoder for `/tmp/carplay_rgd.sock` (`--redact` hides street/destination names; do not run concurrently with `hud_bridge`).
+- `obd_probe`: read-only dual-channel diagnostic probe supporting HSFZ and MOST `0x06/0xF0`.
 
 ---
 
 ## 6. Cross-Compilation
 
 ### Prerequisites
-1. Install [Zig](https://ziglang.org/) (tested with `zig 0.17.1`).
+1. Install [Zig](https://ziglang.org/) (tested with `zig 0.17.1`) and Python 3 (plus `Pillow` if regenerating the PluginApp icon).
 2. Pull the two proprietary runtime libraries from your head unit's `/usr/local/lib/` (**kept local for cross-linking only; do not commit to public repos**):
    - `libvmostclient.so.1.6.0`
    - `libvmost.so.1.6.0`
+3. *(Optional — required only to build `CarPlayHudApp.tar`)* Prepare a local `runtime.tar` extracted from your head unit (containing `/opt/hmi/lib/libAppFramework.A.so`, `libCoreFramework.A.so`, and `/lib/` base libraries for offline symbol/ABI verification; **never commit to public repos**).
 
 ### Build & Test
 
 ```bash
 export RUNTIME_LIB=/path/to/entrynav2/usr/local/lib
+# Optional: also build & offline ABI-verify CarPlayHudApp.tar (requires llvm-readelf & llvm-ifs)
+export RUNTIME_TAR=/path/to/entrynav2/runtime.tar
 ./build.sh
 ```
 
 `build.sh` runs:
-1. Host-side unit tests (`tests/test_hud_render.c` and `tests/test_hud_bridge.c`, `-Wall -Wextra -Werror`);
-2. ARMv7 cross-compilation via `zig cc -target arm-linux-gnueabihf.2.15 -mcpu=cortex_a15+neon` for `hud_probe`, `carplay-shim.so`, `apnl6-hud-shim.so`, `rgd_listen`, and `hud_bridge`;
-3. `tests/check_diagnostic_assets.py` (enforces zero file-logging imports and stream-only logging) plus ELF machine/flag and `GLIBC_2.4`/`2.7` symbol verification.
+1. All host unit tests (`-Wall -Wextra -Werror`): `tests/test_hud_render.c`, `tests/test_hud_bridge.c`, `tests/test_obd_probe.c`, `plugin-app/tests/test_hud_app_host.cpp` (C++98), and `plugin-app/tests/test_hud_app_resources.py`;
+2. ARMv7 cross-compilation via `zig cc -target arm-linux-gnueabihf.2.15 -mcpu=cortex_a15+neon` for `hud_probe`, `carplay-shim.so`, `apnl6-hud-shim.so`, `rgd_listen`, `hud_bridge`, and `obd_probe`;
+3. `tests/check_diagnostic_assets.py` (enforces zero file-logging imports and stream-only logging) plus ELF machine/flag and `GLIBC_2.4`/`2.7` symbol verification;
+4. If `RUNTIME_TAR` is present, builds `libCarPlayHudApp.so` and RHMI resources via `plugin-app/toolchain/hud_app_arm.py`, runs offline dynamic symbol/ABI verification, and packages `build/CarPlayHudApp.tar`.
 
 ---
 
-## 7. Head-Unit Deployment (Prebuilt Package / Manual Setup)
+## 7. Head-Unit Deployment (Core Bridge + Optional Settings App)
 
-> **Safety Rule**: **Never power off the ignition while `/` is mounted read-write (`rw`).** Always validate with the RAM-only trial first before installing persistently.
+> **Safety Rule**: **Never power off the ignition while `/` is mounted read-write (`rw`).** Always validate the core bridge with the RAM-only trial first before installing persistently.
 
-### Quick Install: Prebuilt Release Package (No Compilation Required)
+### 1. Core Bridge: Prebuilt Release Package or From-Source Deploy
 
-End users on a matching head unit can download **`mini-carplay-hud-v0.14.11-entrynav2-armhf.tar.gz`** directly from **[GitHub Releases](https://github.com/cerary/mini-entrynav2-carplay-hud/releases/latest)** (contains the 4 stripped ARMv7 binaries, systemd unit templates, and `try-ram.sh` / `install.sh` / `uninstall.sh` scripts; zero proprietary OEM libraries).
+End users on a matching head unit can check **[GitHub Releases](https://github.com/cerary/mini-entrynav2-carplay-hud/releases)** for prebuilt core archives (containing stripped ARMv7 binaries, systemd unit templates, and `try-ram.sh` / `install.sh` / `uninstall.sh` scripts; zero proprietary OEM libraries). To use the latest `v0.15.3` features (live palette/layout controls and `CarPlayHudApp`), build from source per Section 6 and deploy with the scripts under `deploy/`.
 
-> **⚠️ Firmware Compatibility Note**: The prebuilt archive was compiled and car-verified on a **2021 MINI F56 JCW (EntryNav2 / firmware `202005181837` / optical MOST HUD `0x82/0x00`)**. **If your head unit firmware, hardware variant, or regional navigation version differs, test with `sh try-ram.sh` first or build from source (Section 6) against your own head unit's `/usr/local/lib/`.** Both scripts run an on-unit dynamic linker pre-check and abort cleanly before touching `/` if libraries do not match.
+> **⚠️ Firmware Compatibility Note**: Developed and verified on a **2021 MINI F56 JCW (EntryNav2 / firmware `202005181837` / optical MOST HUD `0x82/0x00`)**. **If your head unit firmware, hardware variant, or regional navigation version differs, always test with `sh try-ram.sh` first or compile against your own head unit's `/usr/local/lib/`.** Both scripts run an on-unit dynamic linker pre-check and abort cleanly before touching `/` if libraries do not match.
 
 **Prerequisites**: ENET cable connected to the vehicle OBD port with head-unit SSH enabled (`169.254.1.0`).
 
 ```sh
-# 1. Copy the downloaded archive to /tmp on the head unit
-scp mini-carplay-hud-v0.14.11-entrynav2-armhf.tar.gz root@169.254.1.0:/tmp/
-
-# 2. SSH into the head unit and extract
-ssh root@169.254.1.0
-cd /tmp && tar -xzf mini-carplay-hud-v0.14.11-entrynav2-armhf.tar.gz
+# 1. Extract the release archive (or stage your built binaries + deploy/ + systemd/) under /tmp/mini-carplay-hud
 cd /tmp/mini-carplay-hud
 
-# 3. [Recommended First] RAM-only trial (zero flash writes; reverts completely on reboot)
+# 2. [Recommended First] RAM-only trial (zero flash writes; reverts completely on reboot)
 sh try-ram.sh
 #    Start CarPlay navigation on your iPhone to confirm HUD rendering and OEM alert yielding
+#    You can also trigger a 5-second windshield preview via CLI:
+#    /tmp/hud_bridge --ctl PREVIEW
 
-# 4. Once verified on your car, install persistently (/opt/hud-port + guarded systemd units)
+# 3. Once verified on your car, install persistently (/opt/hud-port + guarded systemd units)
 sh install.sh
 
-# 5. Confirm '/' is back to 'ro' before rebooting
+# 4. Confirm '/' is back to 'ro' before rebooting
 grep ' / ' /proc/mounts
 reboot
 ```
 
 - **Uninstall**: run `sh /tmp/mini-carplay-hud/uninstall.sh`, verify `/` is `ro`, then `reboot`.
 
+### 2. Native Center-Screen Settings App (`CarPlayHudApp`, Optional)
+
+Once the core bridge is installed and verified, you can install the optional native settings PluginApp (`build/CarPlayHudApp.tar` produced by Section 6):
+
+```sh
+# 1. Copy the verified CarPlayHudApp.tar to /tmp on the head unit
+scp build/CarPlayHudApp.tar root@169.254.1.0:/tmp/
+
+# 2. SSH into the head unit and run install.sh (checks manifest + dynamic symbols, syncs and remounts '/' ro)
+ssh root@169.254.1.0
+mkdir -p /tmp/CarPlayHudApp && tar -xf /tmp/CarPlayHudApp.tar -C /tmp/CarPlayHudApp
+cd /tmp/CarPlayHudApp && sh install.sh
+
+# 3. Confirm '/' is back to 'ro' before rebooting to load the PluginApp
+grep ' / ' /proc/mounts
+reboot
+```
+
+After reboot, open **MINI Connected Apps → Smartphone Apps → CarPlay HUD** on the center display to toggle projection, content, colors, layout, and 5-second previews.
+
+- **Uninstall**: run `sh /tmp/CarPlayHudApp/uninstall.sh` (keeps `/var/local/data/CarPlayHudApp/hud.conf`; pass `--purge` to delete config too), confirm `/` is `ro`, then `reboot`.
+- **No-`rw` Emergency Kill-Switch**: `touch /var/local/data/CarPlayHudApp/app.disable` and reboot disables the plugin cleanly without touching `/`; the plugin also auto-disables after 3 consecutive boot crashes (`app-guard`).
+
 ---
 
-### Manual Deployment (From-Source Reference)
+### 3. Manual Deployment (From-Source Core Reference)
 
 - **Option A: RAM-Only Testing (Reverts completely on reboot)**
 
@@ -290,7 +351,8 @@ systemctl start CARPLAY.service
 
 | Version / Commit | Key Improvements & Fixes |
 |---|---|
-| **`v0.14.11`** (Current Stable) | • **Clean Shared-`TopFrame` OEM Alert Yield (Zero Overlap)**: Real-car captures confirmed Asia-region `apnl6` reuses shared `TopFrame (0x0001)` for speed-camera alerts, writing only `0x0002` text and one of `0x0005/0x0006` icon buffers; `hud_bridge` now tracks child widgets recently written by `apnl6` (2s window) and selectively hides untouched CarPlay widgets (`0x0003` distance, `0x0004` unit, `0x0009/0x000a` lanes, and the alternate double-buffered icon slot) on shared-frame `HUD_OEM_YIELD`, leaving the OEM warning pristine and restoring CarPlay cleanly afterward.<br>• **Hardware-ACK Driven Fast Restore (Replacing Fixed-Delay Timers)**: `apnl6-hud-shim.so` now invokes `g_real_send()` before emitting datagrams (eliminating the `vis=0/1` flush race), reports shared child touches (`HUD_OEM_EV_CHILD_TOUCH`), and forwards `apnl6`'s own `0x0C/0x0D/0x0F` hardware ACKs (`HUD_OEM_EV_HW_ACK`) from `shim_msg_cb`; `hud_bridge` tracks per-slot in-flight self-ACKs and restores `60 ms` after an OEM clear ACK (`200 ms` coalesce for `0x0210/0x0220` child touches so `apnl6`'s draw-to-`vis=1` gap never races, with a `1500 ms` safety fallback); street/maneuver updates self-heal `TopFrame` visibility and `CREATE_INSTANCE` wait is extended to `4500 ms` to avoid duplicate opens.<br>• **Protocol Compliance & Clean SSH Pipe Exit**: Constrained `0x021C FillMode` strictly to factory `{2, 3}`; `hud_probe --stream-logs` now watches `SIGHUP`, parent PID, and `STDOUT_FILENO` `POLLHUP\|POLLERR` to exit immediately on SSH disconnect (preventing orphaned processes from stalling EntryNav2's socket-activated `sshd@*.service` into `Result=timeout` and triggering `ResetManager` reboots); car-verified across 50+ min unplugged driving with zero reboots and zero HUD drops; `test_hud_bridge.c` expanded to **16** regression cases. |
+| **`v0.15.3`** (Current Car-Verified) | • **Native Center-Screen Settings PluginApp (`CarPlayHudApp`)**: Added a pure-C++98 EntryNav2 `bmw::PluginApp` under `plugin-app/` accessible from *MINI Connected Apps → Smartphone Apps → CarPlay HUD*. Provides live in-car control over **master toggle, display content (lanes/road/distance/OEM yield), display colors, display layouts (Composite / OEM Split / Minimal), 5-second windshield previews**, and **runtime status / HUD reset / restore defaults** — with zero MOST I/O in `HmiMain3D`, zero background polling, dirty-diff model updates, 3-crash `app-guard` + `app.disable` kill-switch, and non-overlapping coexistence IDs alongside `JCW Gauge`.<br>• **Real-Car + `apnnavc` 11-Slot Palette Calibration & Native Smooth Arcs**: Verified all EntryNav2 MOST `0x82/0x00` palette slots on MINI F56 hardware; blocked invisible cutout slots `0x09`/`0x0A`, converged UI presets to high-contrast primary (`Pure White 0x04` / `Classic Orange 0x0B` / `OEM Green 0x02`) and secondary/dim (`Grey 0x03` / `OEM Green 0x02` / `Hide 0x00`), and defaulted to native smooth `0x021E` hardware arcs (`arc_poly_compat=0`).<br>• **Live Config Channel, UTF-16 CJK Status & Custom Icon**: Added shared `include/hud_config.h`, atomic `/var/local/data/CarPlayHudApp/hud.conf`, non-blocking `/tmp/hud_ctl.sock`, and `hud_bridge --ctl <CMD>` POSIX client (for BusyBox without `nc -U`); switched dynamic CJK status rows to EntryNav2's native UTF-16 `BasicString<unsigned short>` overload (`HUD：v0.15.3 · 已持久安装`, `CarPlay：已收到 N 条`); added procedural `63×54` monochrome MINI F56 pop-up HUD icon (`res/make_icon.py`).<br>• **Read-Only Dual-Channel Probe & Full Test Suite**: Added read-only `obd_probe` (HSFZ + MOST `0x06/0xF0`); expanded `build.sh` to run 5 host test suites plus optional `RUNTIME_TAR` offline ABI-verified `CarPlayHudApp.tar` packaging; full real-vehicle verification passed on both core bridge and settings app. |
+| **`v0.14.11`** | • **Clean Shared-`TopFrame` OEM Alert Yield (Zero Overlap)**: Real-car captures confirmed Asia-region `apnl6` reuses shared `TopFrame (0x0001)` for speed-camera alerts, writing only `0x0002` text and one of `0x0005/0x0006` icon buffers; `hud_bridge` now tracks child widgets recently written by `apnl6` (2s window) and selectively hides untouched CarPlay widgets (`0x0003` distance, `0x0004` unit, `0x0009/0x000a` lanes, and the alternate double-buffered icon slot) on shared-frame `HUD_OEM_YIELD`, leaving the OEM warning pristine and restoring CarPlay cleanly afterward.<br>• **Hardware-ACK Driven Fast Restore (Replacing Fixed-Delay Timers)**: `apnl6-hud-shim.so` now invokes `g_real_send()` before emitting datagrams (eliminating the `vis=0/1` flush race), reports shared child touches (`HUD_OEM_EV_CHILD_TOUCH`), and forwards `apnl6`'s own `0x0C/0x0D/0x0F` hardware ACKs (`HUD_OEM_EV_HW_ACK`) from `shim_msg_cb`; `hud_bridge` tracks per-slot in-flight self-ACKs and restores `60 ms` after an OEM clear ACK (`200 ms` coalesce for `0x0210/0x0220` child touches so `apnl6`'s draw-to-`vis=1` gap never races, with a `1500 ms` safety fallback); street/maneuver updates self-heal `TopFrame` visibility and `CREATE_INSTANCE` wait is extended to `4500 ms` to avoid duplicate opens.<br>• **Protocol Compliance & Clean SSH Pipe Exit**: Constrained `0x021C FillMode` strictly to factory `{2, 3}`; `hud_probe --stream-logs` now watches `SIGHUP`, parent PID, and `STDOUT_FILENO` `POLLHUP\|POLLERR` to exit immediately on SSH disconnect (preventing orphaned processes from stalling EntryNav2's socket-activated `sshd@*.service` into `Result=timeout` and triggering `ResetManager` reboots); car-verified across 50+ min unplugged driving with zero reboots and zero HUD drops; `test_hud_bridge.c` expanded to **16** regression cases. |
 | **`v0.13.42`** | • **Eliminate `CARPLAY` Disconnect/Reconnect Crash (`carplay-shim.so`)**: Acquire a proper COM reference on `ICinemoIAP*` via native `ICinemoIAP_AddRef` / `ICinemoIAP_Release`, eliminating use-after-free crashes when `CARPLAY` releases `ICinemoIAP` via vtable while the worker is retrying `StartRouteGuidanceUpdates`; replaced blocking `usleep` loops with a non-blocking `CLOCK_MONOTONIC` state machine so `g_ring` never stalls; parses existing `0x001E` `ComponentID` when present and guards all exported hooks with `g_is_carplay`.<br>• **Full Protocol Alignment for Non-Nav Vehicles**: Added automatic `0x82/0x00` `dev_addr` discovery via `0xFFFF`; fixed MHP open to match factory `0xF1/0x05 func=0x0000 op=0x0C` + `0xF1/0x06` listener; aligned `0x022B FRAME_ADD_ITEM` payload to `[frame_id, item_id, 0x00, role]` and `HUD_TYPE_TEXTAREA = 0x01` per factory `apnnavc`; switched `0x0204`/`0x020E`/`0x0219`/`0x021D`/`0x021E`/`0x0220` to factory `op=0x08` (`START_RESULT`), cutting redundant MOST RX ACKs by ~85%; added read-only `0x0C01 CHUDSelection` diagnostic query to `hud_probe --test-draw`.<br>• **Bridge & Observer Hardening (`hud_bridge` / `apnl6-hud-shim.so`)**: Converted `apnl6-hud-shim.so` to `pthread_once` init with bounded self-cleaning handle/instance tables and `0x0201 CGetInstance` tracking; isolated optional-widget `0x0F Error` during `g_hud_opening`, handled `vmost_fd` `POLLERR\|POLLHUP` to prevent 100% CPU spin, completed `0x020E` OEM yield/clear state transitions, reduced session open wait, eliminated initial blank-icon flash, warned on `0x0C04 0×0` size replies, and closed all sockets on `vmostConnect` failure.<br>• **Universal Boot Target & Safe Restart**: Switched `systemd/hud-bridge*.service` to `WantedBy=multi-user.target` for non-nav vehicles; documented safe `CARPLAY.service` stop/kill/start for `KillMode=none`; expanded `test_hud_bridge.c` to 10 regression cases. |
 | **`v0.13.32`** | • **Exact OEM HUD Yield via `apnl6-hud-shim.so`**: Added a minimal read-only `LD_PRELOAD` observer (`src/apnl6_shim.c`, `include/hud_oem_obs.h`) for EntryNav2 Asia nav (`apnl6`) that passively taps `vmostConnect()` and `vmostMostMsgSend()`. It learns top-level OEM HUD Frame `InstanceID`s (`0x0200 CCreateInstance` with `type == 0x08 HUD_TYPE_FRAME`: `TopFrame`, `TopFrame2` speed-camera alerts, `TopFrame3` junction views) from `ResultAck`, ignoring child widget toggles, and notifies `hud_bridge` over non-blocking `/tmp/hud_oem_obs.sock` for instant yield (`vis=1`) and full-frame restore (`vis=0` / release).<br>• **Pure Event-Driven `hud_bridge` Cleanup**: Removed legacy `0x0205 CIsVisible` polling (`--poll-vis`), 12s idle forced redraws, dead keepalive timestamps, and 15s blind timeout restore. Kept OEM yield hold outside `HudSession` so CarPlay reconnects cannot drop yield state; zero idle MOST traffic on highways.<br>• **Zero On-Unit Log File Writes**: Switched all binaries to stream-only logging (fixed 64 KB in-memory ring + `/tmp/hud_log.sock`, `StandardOutput/Error=null` in `systemd` units) with compile-time verification in `tests/check_diagnostic_assets.py`.<br>• **Deployment & Tests**: Added `systemd/apnl6.service.d/` RAM & persistent drop-ins (with 3-try boot crash guard) and updated `build.sh` and `tests/test_hud_bridge.c`. |
 | **`v0.13.16`** | • **Composite Lane + Arrow Layout**: Enlarged `0x5204` lane guidance (~1.6× taller) into the top `27px` band of `1.GuidingIcon` (`120×72`) aligned with the distance readout, and scaled/lowered the maneuver arrow into the bottom `45px`; expanded `HUD_MAX_POLYS` to `96`.<br>• **Text Sanitization & Nav-Source Switching**: Added `sanitize_street_text()` (strips non-BMP emoji, collapses newlines, caps at 24 chars), preserved cached names across empty delta updates, cleared stale maneuver/lane caches when switching nav apps (`Apple Maps <-> Amap`) or shortening routes, and added nearest-maneuver fallback.<br>• **Split-Hash Diff Rendering**: Separated `icon_hash`/`lane_hash` from `content_hash` so routine distance countdown ticks update only text areas without flickering or re-uploading the vector canvas.<br>• **Live Log Streaming & Bounded Shim Fallback**: Added `/tmp/hud_log.sock` (64 KB ring buffer) and `hud_probe --stream-logs` in `hud_bridge`, plus non-blocking log datagrams with a 32 KB bounded file fallback in `carplay-shim.so`.<br>• **OEM Yield Recovery & Clock-Skew Guard**: Fixed `uint64_t` underflow when `EXTERNAL CREATE` arrives during `vmostProcessMessages()`, and cleared `oem_preempted` after the 15s `[HUD_PROBE]` gentle restore when `0x0205` (`IsVisible`) receives no reply—preventing startup bursts from locking normal 1 Hz guidance into 15s updates; added `tests/test_hud_bridge.c`.<br>• *Historical open item (resolved in `v0.13.32`)*: OEM nav/speed-camera popup preemption is now handled cleanly via `apnl6-hud-shim.so` tracking top-level `TopFrame`/`TopFrame2`/`TopFrame3`. |
@@ -303,7 +365,7 @@ systemctl start CARPLAY.service
 ## 10. Copyright & Noncommercial License
 
 - **Copyright**: `Copyright (c) 2026 cerary. All rights reserved.`
-- **Originality**: All pure-C source files in this repository are **original work written from scratch** by the author based on live vehicle captures and binary analysis, with zero third-party code or static image assets; `libvmostclient.so.1` and `libvmost.so.1` belong to your own head unit and are not distributed here.
+- **Originality**: All pure-C / C++98 source files in this repository are **original work written from scratch** by the author based on live vehicle captures and binary analysis, with zero third-party code or static image assets; `libvmostclient.so.1`, `libvmost.so.1`, `libAppFramework.A.so`, and `libCoreFramework.A.so` belong to your own head unit and are not distributed here.
 - **License**: Licensed under **[PolyForm Noncommercial License 1.0.0](LICENSE)**:
   - ✅ **Permitted**: Personal study, research, inspection, noncommercial personal vehicle use, and noncommercial forks/modifications (must retain the original copyright notice and `LICENSE`).
   - ❌ **Commercial Use Prohibited**: Commercial use, bundling, paid retrofit/coding services, or commercial hardware/software distribution is strictly prohibited.
