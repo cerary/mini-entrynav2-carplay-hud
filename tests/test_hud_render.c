@@ -309,12 +309,12 @@ int main(void) {
     st_ov.lane_guidance_idx = 0;
     st_ov.lane_events[0].valid = 1;
     st_ov.lane_events[0].index = 0;
-    st_ov.lane_events[0].lane_count = 9;
-    for (int li = 0; li < 9; li++) {
+    st_ov.lane_events[0].lane_count = HUD_MAX_LANES;
+    for (int li = 0; li < HUD_MAX_LANES; li++) {
         st_ov.lane_events[0].lanes[li].position = (uint16_t)li;
-        st_ov.lane_events[0].lanes[li].status = (li == 4) ? 2 : 0;
+        st_ov.lane_events[0].lanes[li].status = (li == 3) ? 2 : 0;
         st_ov.lane_events[0].lanes[li].angle_count = 1;
-        st_ov.lane_events[0].lanes[li].angles[0] = (li == 0) ? -90 : (li == 8) ? 90 : 0;
+        st_ov.lane_events[0].lanes[li].angles[0] = (li == 0) ? -90 : (li == HUD_MAX_LANES - 1) ? 90 : 0;
     }
     hud_render_build_frame(&st_ov, 1000, 120, 72, 184, 17, &frame);
     assert(frame.lane_visible == 1);

@@ -746,5 +746,5 @@ int main(int argc, char **argv) {
            most_ch.lat_samples ? (unsigned)(most_ch.lat_sum_ms / most_ch.lat_samples) : 0u);
     printf("=== SUMMARY_END ===\n");
     printf("================ OBD_PROBE_DONE hsfz=%d most=%d ================\n", hsfz_ok, most_ok);
-    return (hsfz_ok || most_ok) ? 0 : 0;
+    return (hsfz_ok || most_ok) ? 0 : 1;
 }

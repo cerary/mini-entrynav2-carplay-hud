@@ -512,8 +512,13 @@ int obd_decode_bmw_did(uint8_t ecu, uint16_t did,
                        double *val_out, char *desc_out, size_t desc_cap) {
     double v = 0.0;
     int ok = 0;
+    char scratch[64];
     if (!payload || payload_len == 0) {
         return 0;
+    }
+    if (!desc_out || desc_cap == 0) {
+        desc_out = scratch;
+        desc_cap = sizeof(scratch);
     }
     if (ecu == 0x12u) {
         switch (did) {
@@ -635,8 +640,13 @@ int obd_decode_obd_pid(uint8_t pid,
     double v = 0.0;
     int ok = 0;
     unsigned a, b;
+    char scratch[64];
     if (!payload || payload_len == 0) {
         return 0;
+    }
+    if (!desc_out || desc_cap == 0) {
+        desc_out = scratch;
+        desc_cap = sizeof(scratch);
     }
     a = payload[0];
     b = (payload_len >= 2u) ? payload[1] : 0u;

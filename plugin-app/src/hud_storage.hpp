@@ -2,6 +2,7 @@
 #define CARPLAY_HUD_STORAGE_HPP
 
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,9 +26,16 @@ const long kStableAfterS  = 120;
 const long kLogMaxBytes   = 256L * 1024L;
 
 inline long monoSec() {
+    static int64_t s_originSec = -1;
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) return static_cast<long>(ts.tv_sec);
-    return static_cast<long>(time(NULL));
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        int64_t cur = static_cast<int64_t>(ts.tv_sec);
+        if (s_originSec < 0 || cur < s_originSec) s_originSec = cur;
+        int64_t delta = cur - s_originSec;
+        if (delta > 0x7FFFFFFFLL) delta = 0x7FFFFFFFLL;
+        return static_cast<long>(delta);
+    }
+    return 0L;
 }
 
 inline bool fileExists(const char* path) {
@@ -75,18 +83,24 @@ inline bool readSmallFile(const char* path, char* buf, size_t cap) {
 }
 
 inline bool writeFileAtomically(const char* dataDir, const char* path, const char* text, bool doSync) {
-    if (!path || !text) return false;
+    if (!path || !path[0] || !text) return false;
     char tmp[280];
     int n = snprintf(tmp, sizeof(tmp), "%s.new", path);
     if (n <= 0 || static_cast<size_t>(n) >= sizeof(tmp)) return false;
     ensureDir(dataDir);
     FILE* f = fopen(tmp, "w");
     if (!f) return false;
-    fputs(text, f);
-    fflush(f);
-    if (doSync) fsync(fileno(f));
-    fclose(f);
-    return rename(tmp, path) == 0;
+    bool ok = (fputs(text, f) != EOF) && (fflush(f) == 0) && !ferror(f);
+    if (ok && doSync) {
+        int fd = fileno(f);
+        if (fd < 0 || fsync(fd) != 0) ok = false;
+    }
+    if (fclose(f) != 0) ok = false;
+    if (!ok || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return false;
+    }
+    return true;
 }
 
 inline bool loadHudConfigFile(const char* path, HudConfig& cfg) {

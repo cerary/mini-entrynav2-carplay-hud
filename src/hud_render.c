@@ -67,11 +67,13 @@ static RgdManeuver *find_or_alloc_maneuver(RgdState *st, uint16_t idx) {
             return &st->maneuvers[i];
         }
     }
-    /* Evict lowest index (far behind cursor) */
-    int victim = 0;
-    for (int i = 1; i < HUD_MAX_MANEUVERS; i++) {
-        if (st->maneuvers[i].index < st->maneuvers[victim].index) victim = i;
+    /* Evict lowest index (far behind cursor), never evicting the active maneuver */
+    int victim = -1;
+    for (int i = 0; i < HUD_MAX_MANEUVERS; i++) {
+        if (st->has_man_current && st->maneuvers[i].index == st->man_current_idx) continue;
+        if (victim < 0 || st->maneuvers[i].index < st->maneuvers[victim].index) victim = i;
     }
+    if (victim < 0) victim = 0;
     return &st->maneuvers[victim];
 }
 

@@ -80,7 +80,7 @@ static void* mockBridgeThread(void* arg) {
             }
             char resp[768];
             snprintf(resp, sizeof(resp),
-                     "OK ver=0.15.3 enabled=%u hud_open=1 dev=0x0101 "
+                     "OK ver=0.15.5 enabled=%u hud_open=1 dev=0x0101 "
                      "oem_active=%d oem_seen=%d oem_rx=%u rs=1 man_cnt=4 "
                      "rx5201=12 rx5202=6 rx5204=3 err_streak=0 preview=%d "
                      "c01_ok=1 c01=0x001f show_lanes=%u show_street=%u show_distance=%u "
@@ -165,13 +165,13 @@ int main() {
     assert(sinkSt.textIds[chud::kModelStBridge] == chud::kTidStOnlineOpen);
     assert(sinkSt.textIds[chud::kModelStYield] == chud::kTidStYieldArmed);
     // Verify simplified UTF-8 status strings (RAM-only vs persistent) and CarPlay rx sum (12+6+3 = 21)
-    assert(strcmp(sinkSt.dataHud, "HUD：v0.15.3 · 内存模式") == 0);
+    assert(strcmp(sinkSt.dataHud, "HUD：v0.15.5 · 内存模式") == 0);
     assert(strcmp(sinkSt.dataRgd, "CarPlay：已收到 21 条") == 0);
 
     // Verify UTF-8 -> UTF-16 converter handles ASCII + CJK + middle dot cleanly
     {
         unsigned short u16[64];
-        size_t n16 = chud::utf8ToUtf16("HUD：v0.15.3 · 已持久安装", u16, 64);
+        size_t n16 = chud::utf8ToUtf16("HUD：v0.15.5 · 已持久安装", u16, 64);
         assert(n16 > 10 && u16[0] == 'H' && u16[3] == 0xFF1A && u16[n16] == 0);
     }
 
@@ -185,7 +185,7 @@ int main() {
         snprintf(ctl.persistBinPath, sizeof(ctl.persistBinPath), "%s", fakeBin);
         snprintf(ctl.persistUnitPath, sizeof(ctl.persistUnitPath), "%s", fakeUnit);
         ctl.pushModels(sink);
-        assert(strcmp(sinkSt.dataHud, "HUD：v0.15.3 · 已持久安装") == 0);
+        assert(strcmp(sinkSt.dataHud, "HUD：v0.15.5 · 已持久安装") == 0);
         unlink(fakeBin);
         unlink(fakeUnit);
     }
@@ -330,6 +330,46 @@ int main() {
     pthread_join(th, NULL);
     close(srv.listenFd);
     unlink(sockPath);
+
+    // 5. RunnableRing lifecycle generation token: stale queued timers across onFinalize -> onInit
+    //    must NEVER match the new generation (prevents duplicate timer loops & early crashGuard clear).
+    {
+        void* fakeVtbl[5] = { NULL, NULL, NULL, NULL, NULL };
+        chud::RunnableRing<8> workRing;
+        memset(&workRing, 0, sizeof(workRing));
+        workRing.bindVtbl(fakeVtbl);
+        uint32_t gen = chud::nextLifecycleGen(0);
+        assert(gen == 1u);
+        chud::StandInRunnable* oldTimer = workRing.alloc(gen);
+        assert(oldTimer->vptr == fakeVtbl + 2);
+        assert(chud::RunnableRing<8>::matches(oldTimer, gen) == true);
+        // Simulate appOnFinalize -> appOnInit before oldTimer fires in IDispatcher
+        gen = chud::nextLifecycleGen(gen); // onFinalize (gen=2)
+        assert(chud::RunnableRing<8>::matches(oldTimer, gen) == false);
+        gen = chud::nextLifecycleGen(gen); // next onInit (gen=3)
+        workRing.bindVtbl(fakeVtbl);
+        chud::StandInRunnable* newTimer = workRing.alloc(gen);
+        assert(newTimer != oldTimer);
+        assert(chud::RunnableRing<8>::matches(oldTimer, gen) == false);
+        assert(chud::RunnableRing<8>::matches(newTimer, gen) == true);
+        // Wraparound across uint32_t max skips 0
+        assert(chud::nextLifecycleGen(0xFFFFFFFFu) == 1u);
+    }
+
+    // 6. writeFileAtomically failure preserves existing hud.conf untouched, and monoSec() >= 0
+    {
+        assert(chud::monoSec() >= 0);
+        char goodPath[192];
+        snprintf(goodPath, sizeof(goodPath), "%s/atomic_check.conf", tmpDir);
+        assert(chud::writeFileAtomically(tmpDir, goodPath, "primary_color=11\n", true) == true);
+        // Attempt atomic write where target path is an existing directory -> rename fails, tmp cleaned up
+        char dirTarget[192], tmpArtifact[200];
+        snprintf(dirTarget, sizeof(dirTarget), "%s/dir_target", tmpDir);
+        snprintf(tmpArtifact, sizeof(tmpArtifact), "%s.new", dirTarget);
+        assert(mkdir(dirTarget, 0755) == 0);
+        assert(chud::writeFileAtomically(tmpDir, dirTarget, "bad\n", true) == false);
+        assert(chud::fileExists(tmpArtifact) == false);
+    }
 
     printf("ALL test_hud_app_host ASSERTIONS PASSED!\n");
     return 0;

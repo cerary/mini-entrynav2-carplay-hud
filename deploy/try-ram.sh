@@ -35,6 +35,7 @@ $missing"
 fi
 
 say "staging binaries into /tmp (RAM only)..."
+rm -f /tmp/hud_bridge /tmp/hud_probe /tmp/carplay-shim.so /tmp/apnl6-hud-shim.so
 cp "$BIN_DIR/hud_bridge" "$BIN_DIR/hud_probe" "$BIN_DIR/carplay-shim.so" "$BIN_DIR/apnl6-hud-shim.so" /tmp/
 chmod 0755 /tmp/hud_bridge /tmp/hud_probe /tmp/carplay-shim.so /tmp/apnl6-hud-shim.so
 

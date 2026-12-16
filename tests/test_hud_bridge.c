@@ -19,6 +19,8 @@ typedef struct {
     uint32_t circle_mutations;
     uint32_t remove_all_mutations;
     uint32_t vis0_mask;
+    uint32_t vis1_mask;
+    uint32_t release_mask;
     uint16_t last_text_inst;
     uint16_t last_dev_addr;
     uint8_t  last_fblock_id;
@@ -75,9 +77,17 @@ int vmostMostMsgSend(VMost_Msg_t *msg) {
     if (msg->fblock_id == HUD_FBLOCK_ID) {
         if (msg->func_id == HUD_FUNC_SET_VISIBILITY) {
             g_bus.set_vis_mutations++;
-            if (msg->data && msg->data_len >= 3 && msg->data[2] == 0) {
+            if (msg->data && msg->data_len >= 3) {
                 uint16_t vi = ((uint16_t)msg->data[0] << 8) | msg->data[1];
-                if (vi < 32) g_bus.vis0_mask |= (1u << vi);
+                if (vi < 32) {
+                    if (msg->data[2] == 0) g_bus.vis0_mask |= (1u << vi);
+                    else g_bus.vis1_mask |= (1u << vi);
+                }
+            }
+        } else if (msg->func_id == HUD_FUNC_RELEASE_INSTANCE) {
+            if (msg->data && msg->data_len >= 2) {
+                uint16_t ri = ((uint16_t)msg->data[0] << 8) | msg->data[1];
+                if (ri < 32) g_bus.release_mask |= (1u << ri);
             }
         } else if (msg->func_id == HUD_FUNC_TEXTAREA_SET_TEXT) {
             g_bus.text_mutations++;
@@ -622,8 +632,8 @@ int main(void) {
     g_test_now_ms = 155180; /* 80ms later: still coalescing, does not race apnl6's draw->vis=1 gap */
     hud_bridge_tick_active(-1, &f1, 0, 155180);
     assert(display_mutations(&g_bus) == mut_before_child);
-    g_test_now_ms = 155310;
-    hud_bridge_tick_active(-1, &f1, 0, 155310);
+    g_test_now_ms = 155100 + HUD_OEM_CHILD_TOUCH_COALESCE_MS + 10;
+    hud_bridge_tick_active(-1, &f1, 0, g_test_now_ms);
     uint32_t mut_after_child = display_mutations(&g_bus);
     assert(mut_after_child > mut_before_child);
 
@@ -763,7 +773,7 @@ int main(void) {
 
     char ctl_resp[768];
     assert(hud_ctl_handle_line("GET_STATUS\n", ctl_resp, sizeof(ctl_resp), 190100) == 0);
-    assert(strstr(ctl_resp, "OK ver=0.15.3") != NULL);
+    assert(strstr(ctl_resp, "OK ver=0.15.5") != NULL);
     assert(strstr(ctl_resp, "enabled=1") != NULL);
     assert(strstr(ctl_resp, "primary_color=4") != NULL);
     assert(strstr(ctl_resp, "arc_poly_compat=0") != NULL);
@@ -847,7 +857,7 @@ int main(void) {
         if (pid == 0) {
             char c_resp[768];
             int rc_cli = hud_ctl_client_send(sock_path, "GET_STATUS", c_resp, sizeof(c_resp));
-            _exit((rc_cli == 0 && strstr(c_resp, "OK ver=0.15.3") != NULL &&
+            _exit((rc_cli == 0 && strstr(c_resp, "OK ver=0.15.5") != NULL &&
                    strstr(c_resp, "c01_ok=1 c01=0x001f") != NULL) ? 0 : 1);
         }
         int served = 0;
@@ -868,6 +878,525 @@ int main(void) {
         g_ctl_listen_fd = -1;
         close(sfd);
         unlink(sock_path);
+    }
+
+    /* Case 20: Cached same-icon Type-A warning (no 0x0220 before TopFrame vis=1) hides
+     * CarPlay-dirty icon buffers so CarPlay arrow never overlaps OEM warning, while
+     * preserving an untouched icon buffer that still holds a cached OEM icon. */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(200000);
+    hud_bridge_tick_active(-1, &f1, 1, 200050); /* draws icon2 (0x0006); icon1 untouched */
+    assert(g_hud.carplay_dirty[H_ICON2] == 1 && g_hud.carplay_dirty[H_ICON1] == 0);
+    g_bus.vis0_mask = 0;
+    g_test_now_ms = 201000;
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0; ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_SET_VIS; ev.func_id = HUD_FUNC_SET_VISIBILITY;
+    ev.obj_inst = g_hud.frame_id; ev.val = 1;
+    hud_oem_handle_event(-1, &ev);
+    assert((g_bus.vis0_mask & (1u << g_hud.icon2_id)) != 0); /* CarPlay dirty icon2 hidden */
+    assert((g_bus.vis0_mask & (1u << g_hud.icon1_id)) == 0); /* Clean icon1 preserved for OEM */
+    ev.val = 0; hud_oem_handle_event(-1, &ev);
+
+    /* Now CarPlay draws a second maneuver into icon1 -> BOTH icon1 & icon2 are dirty. */
+    HudRenderFrame f_m2 = make_frame(301, "300");
+    f_m2.icon_hash = 0x9999u;
+    g_test_now_ms = 202000;
+    g_hud.oem_wait_ack = 0; g_hud.restore_at_ms = 0; g_hud.need_full_restore = 0;
+    hud_bridge_tick_active(-1, &f_m2, 1, 202000);
+    HudRenderFrame f_m3 = make_frame(302, "250");
+    f_m3.icon_hash = 0xAAAAu;
+    g_test_now_ms = 202100;
+    hud_bridge_tick_active(-1, &f_m3, 1, 202100);
+    assert(g_hud.carplay_dirty[H_ICON1] == 1 && g_hud.carplay_dirty[H_ICON2] == 1);
+    g_bus.vis0_mask = 0;
+    g_test_now_ms = 203000;
+    ev.val = 1;
+    hud_oem_handle_event(-1, &ev);
+    assert((g_bus.vis0_mask & (1u << g_hud.icon1_id)) != 0);
+    assert((g_bus.vis0_mask & (1u << g_hud.icon2_id)) != 0);
+    assert((g_bus.vis0_mask & (1u << g_hud.street_id)) != 0);
+    assert((g_bus.vis0_mask & (1u << g_hud.dist_id)) != 0);
+
+    /* Case 21: High-priority queue race: TopFrame vis=1 arrives BEFORE apnl6 0x0210(street).
+     * Street is hidden on yield (no CarPlay street leak), then immediately re-shown when late 0x0210 arrives. */
+    assert(g_hud.oem_hid_by_yield[H_STREET] == 1);
+    g_bus.vis1_mask = 0;
+    g_test_now_ms = 203010;
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0; ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_CHILD_TOUCH; ev.func_id = HUD_FUNC_TEXTAREA_SET_TEXT;
+    ev.obj_inst = g_hud.street_id;
+    hud_oem_handle_event(-1, &ev);
+    assert((g_bus.vis1_mask & (1u << g_hud.street_id)) != 0);
+    assert(g_hud.oem_hid_by_yield[H_STREET] == 0);
+    assert(g_hud.carplay_dirty[H_STREET] == 0);
+
+    /* Case 22: Both icon buffers touched by OEM within 2s -> keeps oem_last_icon_id and hides sibling. */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(210000);
+    hud_bridge_tick_active(-1, &f1, 1, 210050);
+    g_test_now_ms = 211000;
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0; ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_CHILD_TOUCH; ev.func_id = HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS;
+    ev.obj_inst = g_hud.icon1_id;
+    hud_oem_handle_event(-1, &ev);
+    g_test_now_ms = 211200;
+    ev.obj_inst = g_hud.icon2_id;
+    hud_oem_handle_event(-1, &ev);
+    assert(g_hud.oem_last_icon_id == g_hud.icon2_id);
+    g_bus.vis0_mask = 0;
+    g_test_now_ms = 211250;
+    ev.kind = HUD_OEM_EV_SET_VIS; ev.func_id = HUD_FUNC_SET_VISIBILITY;
+    ev.obj_inst = g_hud.frame_id; ev.val = 1;
+    hud_oem_handle_event(-1, &ev);
+    assert((g_bus.vis0_mask & (1u << g_hud.icon1_id)) != 0);
+    assert((g_bus.vis0_mask & (1u << g_hud.icon2_id)) == 0);
+
+    /* Case 23: 0x021D polygon draw extends coalesce window; child 0x020E waits for long coalesce. */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(220000);
+    hud_bridge_tick_active(-1, &f1, 1, 220050);
+    g_test_now_ms = 225000;
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0; ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_CHILD_TOUCH; ev.func_id = HUD_FUNC_IMAGE_ADD_POLYGON;
+    ev.obj_inst = g_hud.icon1_id; ev.val = 1;
+    hud_oem_handle_event(-1, &ev);
+    assert(g_hud.oem_wait_ack == 0);
+    assert(g_hud.need_full_restore == 1);
+    assert(g_hud.restore_at_ms == 225000 + HUD_OEM_CHILD_TOUCH_COALESCE_MS);
+    g_test_now_ms = 225050;
+    ev.func_id = HUD_FUNC_SWITCH_VISIBILITY;
+    ev.obj_inst = g_hud.icon2_id; ev.extra_inst = g_hud.icon1_id; ev.val = 1;
+    hud_oem_handle_event(-1, &ev);
+    assert(g_hud.oem_wait_ack == 1 && g_hud.oem_wait_long_coalesce == 1);
+    g_test_now_ms = 225080;
+    emit_hw_ack(HUD_FUNC_SWITCH_VISIBILITY, g_hud.icon2_id);
+    assert(g_hud.oem_wait_ack == 0);
+    assert(g_hud.restore_at_ms == 225080 + HUD_OEM_CHILD_TOUCH_COALESCE_MS);
+
+    /* Case 24: Second OEM frame (TopFrame2 = 0x000b) activating while TopFrame (0x0001) is already active
+     * still hides g_hud.frame_id (0x0001). */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(230000);
+    hud_bridge_tick_active(-1, &f1, 1, 230050);
+    g_bus.vis0_mask = 0;
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0; ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_SET_VIS; ev.func_id = HUD_FUNC_SET_VISIBILITY;
+    ev.obj_inst = g_hud.frame_id; ev.val = 1;
+    hud_oem_handle_event(-1, &ev);
+    assert((g_bus.vis0_mask & (1u << g_hud.frame_id)) == 0);
+    ev.obj_inst = 0x000b; ev.val = 1;
+    hud_oem_handle_event(-1, &ev);
+    assert((g_bus.vis0_mask & (1u << g_hud.frame_id)) != 0);
+    assert(g_hud.frame_hidden_for_oem == 1);
+
+    /* Case 25: hud_session_close() while OEM HUD is active must NOT hide/release TopFrame (0x0001). */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(240000);
+    hud_bridge_tick_active(-1, &f1, 1, 240050);
+    hud_oem_add_active(g_hud.frame_id);
+    g_bus.vis0_mask = 0;
+    g_bus.release_mask = 0;
+    hud_session_close(-1);
+    assert((g_bus.vis0_mask & (1u << 0x0001)) == 0);
+    assert(g_bus.release_mask == 0);
+    assert((g_bus.vis0_mask & (1u << 0x0003)) != 0); /* dirty CarPlay dist hidden */
+    assert(g_hud.open == 0);
+
+    /* Case 26: oem_wait_ack and coalesce window are NOT bypassed by hud_bridge_ingest_rgd() or SET (last_hash=0). */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(250000);
+    hud_bridge_tick_active(-1, &f1, 1, 250050);
+    g_test_now_ms = 255000;
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0; ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_CHILD_TOUCH; ev.func_id = HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS;
+    ev.obj_inst = g_hud.icon1_id;
+    hud_oem_handle_event(-1, &ev);
+    assert(g_hud.oem_wait_ack == 1);
+    hud_ctl_mark_config_dirty(); /* sets last_hash = 0 */
+    assert(g_hud.last_hash == 0);
+    uint32_t mut_wait = display_mutations(&g_bus);
+    hud_bridge_tick_active(-1, &f1, 1, 255100);
+    assert(display_mutations(&g_bus) == mut_wait); /* still waiting for HW ack! */
+    emit_hw_ack(HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS, g_hud.icon1_id);
+    assert(g_hud.oem_wait_ack == 0);
+    g_test_now_ms = 255200;
+    hud_bridge_tick_active(-1, &f1, 1, 255200);
+    assert(display_mutations(&g_bus) == mut_wait); /* still in coalesce window even with last_hash == 0! */
+    g_test_now_ms = 255100 + HUD_OEM_CHILD_TOUCH_COALESCE_MS + 10;
+    hud_bridge_tick_active(-1, &f1, 1, g_test_now_ms);
+    assert(display_mutations(&g_bus) > mut_wait);
+
+    /* Case 27: HUD_OEM_EV_RESET clears stuck OEM hold and allows CarPlay HUD to restore immediately. */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(260000);
+    hud_bridge_tick_active(-1, &f1, 1, 260050);
+    hud_oem_add_active(0x000b);
+    assert(hud_oem_is_active() == 1);
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0; ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_RESET;
+    hud_oem_handle_event(-1, &ev);
+    assert(hud_oem_is_active() == 0);
+    assert(g_hud.need_full_restore == 1);
+    uint32_t mut_before_rst = display_mutations(&g_bus);
+    hud_bridge_tick_active(-1, &f1, 0, 260100);
+    assert(display_mutations(&g_bus) > mut_before_rst);
+
+    /* Case 28: Per-slot inflight expiry: continuous 1Hz distance ticks must NOT keep stale H_FRAME inflight alive. */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(270000);
+    hud_note_our_tx(HUD_FUNC_SET_VISIBILITY, g_hud.frame_id);
+    assert(g_hud.inflight_vis[H_FRAME] == 1);
+    for (uint64_t t = 271000; t <= 275000; t += 1000) {
+        g_test_now_ms = t;
+        hud_note_our_tx(HUD_FUNC_TEXTAREA_SET_TEXT, g_hud.dist_id);
+    }
+    assert(g_hud.inflight_vis[H_FRAME] == 0);  /* expired independently after >4000ms */
+    assert(g_hud.inflight_text[H_DIST] > 0);   /* active dist slot unaffected */
+
+    /* Case 29: Repeated 0x0204(TopFrame, 1) after >2s during a long OEM alert must NOT hide OEM's own widgets. */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(280000);
+    hud_bridge_tick_active(-1, &f1, 1, 280050);
+    g_test_now_ms = 281000;
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0; ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_CHILD_TOUCH; ev.func_id = HUD_FUNC_TEXTAREA_SET_TEXT;
+    ev.obj_inst = g_hud.dist_id;
+    hud_oem_handle_event(-1, &ev);
+    ev.func_id = HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS;
+    ev.obj_inst = g_hud.icon1_id;
+    hud_oem_handle_event(-1, &ev);
+    ev.kind = HUD_OEM_EV_SET_VIS; ev.func_id = HUD_FUNC_SET_VISIBILITY;
+    ev.obj_inst = g_hud.frame_id; ev.val = 1;
+    g_bus.vis0_mask = 0; g_bus.vis1_mask = 0;
+    hud_oem_handle_event(-1, &ev);
+    assert((g_bus.vis0_mask & (1u << g_hud.dist_id)) == 0);
+    assert((g_bus.vis0_mask & (1u << g_hud.icon1_id)) == 0);
+    assert((g_bus.vis0_mask & (1u << g_hud.street_id)) != 0);
+    /* 5 seconds later (> HUD_OEM_CHILD_WRITE_WINDOW_MS): apnl6 re-sends TopFrame vis=1 */
+    g_test_now_ms = 286000;
+    g_bus.vis0_mask = 0; g_bus.vis1_mask = 0;
+    hud_oem_handle_event(-1, &ev);
+    assert(g_bus.vis0_mask == 0); /* must NOT hide OEM's aged dist/icon! */
+
+    /* Case 30: User hid distance (show_distance=0) & CarPlay left icon2 hidden as back-buffer;
+     * OEM writes dist + icon2 + TopFrame vis=1 -> must unhide OEM's dist & icon2 while hiding CarPlay's icon1/street. */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(290000);
+    g_cfg.show_distance = 0;
+    hud_bridge_tick_active(-1, &f1, 1, 290050);
+    uint16_t cp_front = g_hud.icon_front;
+    uint16_t cp_back  = (cp_front == g_hud.icon1_id) ? g_hud.icon2_id : g_hud.icon1_id;
+    g_test_now_ms = 291000;
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0; ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_CHILD_TOUCH; ev.func_id = HUD_FUNC_TEXTAREA_SET_TEXT;
+    ev.obj_inst = g_hud.dist_id;
+    hud_oem_handle_event(-1, &ev);
+    ev.func_id = HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS;
+    ev.obj_inst = cp_back;
+    hud_oem_handle_event(-1, &ev);
+    ev.kind = HUD_OEM_EV_SET_VIS; ev.func_id = HUD_FUNC_SET_VISIBILITY;
+    ev.obj_inst = g_hud.frame_id; ev.val = 1;
+    g_bus.vis0_mask = 0; g_bus.vis1_mask = 0;
+    hud_oem_handle_event(-1, &ev);
+    assert((g_bus.vis0_mask & (1u << cp_front)) != 0);
+    assert((g_bus.vis0_mask & (1u << g_hud.street_id)) != 0);
+    assert((g_bus.vis1_mask & (1u << g_hud.dist_id)) != 0);  /* unhid OEM distance despite show_distance=0 */
+    assert((g_bus.vis1_mask & (1u << cp_back)) != 0);        /* unhid OEM icon in CarPlay's back buffer */
+    g_cfg.show_distance = 1;
+
+    /* Case 31: Explicit OEM 0x0204(icon1, 0) clears oem_child_write_ms so icon1 is not treated as kept_icon. */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(300000);
+    hud_bridge_tick_active(-1, &f1, 1, 300050);
+    g_test_now_ms = 301000;
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0; ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_CHILD_TOUCH; ev.func_id = HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS;
+    ev.obj_inst = g_hud.icon1_id;
+    hud_oem_handle_event(-1, &ev);
+    assert(g_hud.oem_child_write_ms[H_ICON1] == 301000);
+    ev.func_id = HUD_FUNC_SET_VISIBILITY;
+    ev.obj_inst = g_hud.icon1_id;
+    ev.val = 0;
+    hud_oem_handle_event(-1, &ev);
+    assert(g_hud.oem_child_write_ms[H_ICON1] == 0);
+
+    /* Case 32: Late OEM polygon draw (queue race where TopFrame vis=1 beat 0x0220+0x021D) self-heals icon visibility,
+     * and OEM draw into icon1 before CarPlay's first icon render (icon_was_visible==0) unhides icon1. */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(310000);
+    hud_bridge_tick_active(-1, &f1, 1, 310050);
+    uint16_t race_icon = g_hud.icon_front;
+    g_test_now_ms = 311000;
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0; ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_SET_VIS; ev.func_id = HUD_FUNC_SET_VISIBILITY;
+    ev.obj_inst = g_hud.frame_id; ev.val = 1;
+    g_bus.vis0_mask = 0; g_bus.vis1_mask = 0;
+    hud_oem_handle_event(-1, &ev);
+    assert((g_bus.vis0_mask & (1u << race_icon)) != 0); /* CarPlay dirty icon hidden on yield */
+    /* Now late OEM polygon draw arrives into the same icon */
+    ev.kind = HUD_OEM_EV_CHILD_TOUCH; ev.func_id = HUD_FUNC_IMAGE_ADD_POLYGON;
+    ev.obj_inst = race_icon;
+    g_bus.vis1_mask = 0;
+    hud_oem_handle_event(-1, &ev);
+    assert((g_bus.vis1_mask & (1u << race_icon)) != 0); /* self-healed OEM icon visibility */
+    /* Sub-case: icon_was_visible == 0 (just after open) + OEM draws into icon1 -> must unhide icon1 */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(320000);
+    assert(g_hud.icon_was_visible == 0);
+    g_test_now_ms = 320100;
+    ev.kind = HUD_OEM_EV_CHILD_TOUCH; ev.func_id = HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS;
+    ev.obj_inst = g_hud.icon1_id;
+    hud_oem_handle_event(-1, &ev);
+    ev.kind = HUD_OEM_EV_SET_VIS; ev.func_id = HUD_FUNC_SET_VISIBILITY;
+    ev.obj_inst = g_hud.frame_id; ev.val = 1;
+    g_bus.vis1_mask = 0;
+    hud_oem_handle_event(-1, &ev);
+    assert((g_bus.vis1_mask & (1u << g_hud.icon1_id)) != 0);
+    assert(g_hud.icon_was_visible == 1);
+
+    /* Case 33: hud_session_close() during OEM pre-show window (oem_wait_ack && oem_wait_long_coalesce)
+     * must NOT hide/release TopFrame (0x0001); only hide carplay_dirty widgets. */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(330000);
+    hud_bridge_tick_active(-1, &f1, 1, 330050);
+    g_test_now_ms = 331000;
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0; ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_CHILD_TOUCH; ev.func_id = HUD_FUNC_TEXTAREA_SET_TEXT;
+    ev.obj_inst = g_hud.dist_id;
+    hud_oem_handle_event(-1, &ev);
+    assert(g_hud.oem_wait_ack == 1 && g_hud.oem_wait_long_coalesce == 1);
+    uint16_t c33_frame = g_hud.frame_id, c33_dist = g_hud.dist_id, c33_street = g_hud.street_id;
+    g_bus.vis0_mask = 0; g_bus.release_mask = 0;
+    hud_session_close(-1);
+    assert((g_bus.vis0_mask & (1u << c33_frame)) == 0);
+    assert(g_bus.release_mask == 0);
+    assert((g_bus.vis0_mask & (1u << c33_dist)) == 0);   /* OEM just wrote dist -> not dirty */
+    assert((g_bus.vis0_mask & (1u << c33_street)) != 0); /* CarPlay dirty street hidden */
+
+    /* Case 34: HUD_ERR from OEM active or foreign instance (0x000b) must NOT trip g_hud_error_seen. */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(340000);
+    g_hud_error_seen = 0; g_hud_err_streak = 0;
+    {
+        uint8_t foreign_data[2] = { 0x00, 0x0b };
+        VMost_Msg_t emsg;
+        memset(&emsg, 0, sizeof(emsg));
+        emsg.fblock_id = HUD_FBLOCK_ID; emsg.inst_id = HUD_INST_ID;
+        emsg.func_id = HUD_FUNC_SET_VISIBILITY; emsg.op_type = VMOST_OP_ERROR;
+        emsg.data = foreign_data; emsg.data_len = 2;
+        on_most_msg(&emsg, NULL);
+        assert(g_hud_error_seen == 0 && g_hud_err_streak == 0);
+        /* Now while OEM is active, even an error on 0x0001 must not tear down CarPlay */
+        hud_oem_add_active(g_hud.frame_id);
+        uint8_t frame_data[2] = { 0x00, 0x01 };
+        emsg.data = frame_data;
+        on_most_msg(&emsg, NULL);
+        assert(g_hud_error_seen == 0 && g_hud_err_streak == 0);
+        /* When OEM is inactive, error on our own 0x0001 DOES trip g_hud_error_seen */
+        hud_oem_remove_active(g_hud.frame_id);
+        on_most_msg(&emsg, NULL);
+        assert(g_hud_error_seen == 1);
+        g_hud_error_seen = 0; g_hud_err_streak = 0;
+    }
+
+    /* Case 35: HUD_OEM_EV_RESET while waiting for HW ack (!was_active && oem_wait_ack) restores immediately. */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(350000);
+    hud_bridge_tick_active(-1, &f1, 1, 350050);
+    g_test_now_ms = 351000;
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0; ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_CHILD_TOUCH; ev.func_id = HUD_FUNC_TEXTAREA_SET_TEXT;
+    ev.obj_inst = g_hud.dist_id;
+    hud_oem_handle_event(-1, &ev);
+    assert(g_hud.oem_wait_ack == 1 && g_hud.oem_wait_deadline_ms != 0);
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0; ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_RESET;
+    hud_oem_handle_event(-1, &ev);
+    assert(g_hud.oem_wait_ack == 0 && g_hud.oem_wait_deadline_ms == 0 && g_hud.need_full_restore == 1);
+    uint32_t mut_b35 = display_mutations(&g_bus);
+    hud_bridge_tick_active(-1, &f1, 0, 351010);
+    assert(display_mutations(&g_bus) > mut_b35);
+
+    /* Case 36: Real-car 0x0204 (OpType=0x08) non-ACK resolved by MHP 0x0300 packetizer flush ACK,
+     * while our own in-flight flush ACK (<250ms) is consumed without false early restore. */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(360000);
+    g_test_now_ms = 360050;
+    hud_bridge_tick_active(-1, &f1, 1, 360050);
+    assert(g_hud.inflight_flush == 1);
+    /* OEM TopFrame2 activates and clears 20ms after our render while our flush is still in flight */
+    g_test_now_ms = 360070;
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0; ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_SET_VIS; ev.func_id = HUD_FUNC_SET_VISIBILITY;
+    ev.obj_inst = 0x0043; ev.val = 1;
+    hud_oem_handle_event(-1, &ev); /* triggers our yield flush -> inflight_flush == 2 */
+    assert(g_hud.inflight_flush == 2);
+    g_test_now_ms = 360080;
+    ev.val = 0;
+    hud_oem_handle_event(-1, &ev);
+    assert(g_hud.oem_wait_ack == 1 && g_hud.oem_wait_func == HUD_FUNC_SET_VISIBILITY);
+    /* Our two self 0x0300 ACKs arrive first -> must consume inflight_flush (2->1->0), NOT clear oem_wait_ack */
+    emit_hw_ack(HUD_FUNC_TERMINAL_INTERFACE, 0);
+    assert(g_hud.inflight_flush == 1 && g_hud.oem_wait_ack == 1);
+    emit_hw_ack(HUD_FUNC_TERMINAL_INTERFACE, 0);
+    assert(g_hud.inflight_flush == 0 && g_hud.oem_wait_ack == 1);
+    /* Next 0x0300 ACK is apnl6's clear packetizer flush -> resolves 0x0204 wait immediately (60ms coalesce)! */
+    g_test_now_ms = 360090;
+    emit_hw_ack(HUD_FUNC_TERMINAL_INTERFACE, 0);
+    assert(g_hud.oem_wait_ack == 0 && g_hud.restore_at_ms == 360090 + HUD_OEM_ACK_COALESCE_MS);
+    /* Also verify forwarded HUD_OEM_EV_HW_ACK(0x0300) from apnl6_shim resolves 0x0204 wait */
+    g_test_now_ms = 361000;
+    ev.val = 1; hud_oem_handle_event(-1, &ev);
+    g_test_now_ms = 361200;
+    ev.val = 0; hud_oem_handle_event(-1, &ev);
+    assert(g_hud.oem_wait_ack == 1);
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0; ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_HW_ACK; ev.func_id = HUD_FUNC_TERMINAL_INTERFACE; ev.op_type = 0x0D;
+    g_test_now_ms = 361215;
+    hud_oem_handle_event(-1, &ev);
+    assert(g_hud.oem_wait_ack == 0 && g_hud.restore_at_ms == 361215 + HUD_OEM_ACK_COALESCE_MS);
+
+    /* Case 37: 0x020E (CSwitchVisibility) off=0x0000 hardware rx_inst=0x0000 ACK matching & icon_front sync */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(370000);
+    g_test_now_ms = 370050;
+    hud_bridge_tick_active(-1, &f1, 1, 370050);
+    uint16_t c37_back = (g_hud.icon_front == g_hud.icon1_id) ? g_hud.icon2_id : g_hud.icon1_id;
+    g_test_now_ms = 371000;
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0; ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_CHILD_TOUCH; ev.func_id = HUD_FUNC_SWITCH_VISIBILITY;
+    ev.obj_inst = 0x0000; ev.extra_inst = c37_back; ev.val = 1;
+    hud_oem_handle_event(-1, &ev);
+    assert(g_hud.icon_front == c37_back && g_hud.icon_was_visible == 1);
+    assert(g_hud.oem_wait_ack == 1 && g_hud.oem_wait_sw_zero_off == 1);
+    /* Self 0x020E(0x0000, icon1) inflight consumes first rx_inst=0x0000 without clearing OEM wait */
+    send_hud_switch_vis(g_hud.dev, 0x0000, g_hud.icon1_id);
+    assert(g_hud.inflight_sw[0] == 1);
+    emit_hw_ack(HUD_FUNC_SWITCH_VISIBILITY, 0x0000);
+    assert(g_hud.inflight_sw[0] == 0 && g_hud.oem_wait_ack == 1);
+    /* Second rx_inst=0x0000 matches apnl6's 0x020E(off=0, on=c37_back) hardware echo */
+    emit_hw_ack(HUD_FUNC_SWITCH_VISIBILITY, 0x0000);
+    assert(g_hud.oem_wait_ack == 0 && g_hud.oem_wait_sw_zero_off == 0);
+
+    /* Case 38: 0x0215 (CImageAddBitmap) child-touch late unhide & foreign ErrorAck immunity */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    setup_open_session(380000);
+    g_test_now_ms = 380050;
+    hud_bridge_tick_active(-1, &f1, 1, 380050);
+    {
+        uint8_t bmp_foreign[2] = { 0x00, 0x15 };
+        VMost_Msg_t emsg;
+        memset(&emsg, 0, sizeof(emsg));
+        emsg.fblock_id = HUD_FBLOCK_ID; emsg.inst_id = HUD_INST_ID;
+        emsg.func_id = HUD_FUNC_IMAGE_ADD_BITMAP; emsg.op_type = VMOST_OP_ERROR;
+        emsg.data = bmp_foreign; emsg.data_len = 2;
+        on_most_msg(&emsg, NULL);
+        assert(g_hud_err_streak == 0 && g_hud_error_seen == 0);
+    }
+    g_test_now_ms = 381000;
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0; ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_SET_VIS; ev.func_id = HUD_FUNC_SET_VISIBILITY;
+    ev.obj_inst = g_hud.frame_id; ev.val = 1;
+    hud_oem_handle_event(-1, &ev); /* yields shared TopFrame and hides CarPlay dirty icon_front */
+    uint16_t c38_front = g_hud.icon_front;
+    assert(g_hud.oem_hid_by_yield[our_inst_slot(c38_front)] == 1);
+    g_bus.vis1_mask = 0;
+    ev.kind = HUD_OEM_EV_CHILD_TOUCH; ev.func_id = HUD_FUNC_IMAGE_ADD_BITMAP;
+    ev.obj_inst = c38_front; ev.val = 1;
+    hud_oem_handle_event(-1, &ev);
+    assert((g_bus.vis1_mask & (1u << c38_front)) != 0);
+
+    /* Case 39: Live SET oem_yield transitions (1->0 unblocks oem_wait_ack; 0->1 immediately yields active OEM) */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    hud_config_set_defaults(&g_cfg);
+    setup_open_session(390000);
+    g_test_now_ms = 390050;
+    hud_bridge_tick_active(-1, &f1, 1, 390050);
+    g_test_now_ms = 390500;
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0; ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_CHILD_TOUCH; ev.func_id = HUD_FUNC_TEXTAREA_SET_TEXT;
+    ev.obj_inst = g_hud.dist_id;
+    hud_oem_handle_event(-1, &ev);
+    assert(g_hud.oem_wait_ack == 1);
+    assert(hud_ctl_handle_line("SET oem_yield=0\n", ctl_resp, sizeof(ctl_resp), 390520) == 0);
+    assert(g_hud.oem_wait_ack == 0 && g_hud.restore_at_ms == 0);
+    /* While oem_yield=0, OEM activates TopFrame2 (0x0043); CarPlay keeps rendering */
+    hud_oem_add_active(0x0043);
+    hud_bridge_tick_active(-1, &f1, 1, 390600);
+    assert(g_hud.frame_hidden_for_oem == 0);
+    g_bus.vis0_mask = 0;
+    /* Re-enabling oem_yield=1 while 0x0043 is active immediately hides CarPlay TopFrame */
+    assert(hud_ctl_handle_line("SET oem_yield=1\n", ctl_resp, sizeof(ctl_resp), 390700) == 0);
+    assert(g_hud.frame_hidden_for_oem == 1);
+    assert((g_bus.vis0_mask & (1u << g_hud.frame_id)) != 0);
+    hud_oem_remove_active(0x0043);
+
+    /* Case 40: show_distance=0 and show_street=0 skip redundant 0x0210 writes & keep carplay_dirty==0 */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
+    hud_config_set_defaults(&g_cfg);
+    g_cfg.show_distance = 0;
+    g_cfg.show_street = 0;
+    setup_open_session(400000);
+    g_bus.text_mutations = 0;
+    hud_bridge_tick_active(-1, &f1, 1, 400050);
+    assert(g_bus.text_mutations == 0);
+    assert(g_hud.carplay_dirty[H_DIST] == 0 && g_hud.carplay_dirty[H_UNIT] == 0 && g_hud.carplay_dirty[H_STREET] == 0);
+    hud_config_set_defaults(&g_cfg);
+
+    /* Case 41: log_ring_append 2-chunk wraparound and >= HUD_LOG_RING_CAP overflow integrity */
+    {
+        g_log_ring_head = HUD_LOG_RING_CAP - 5;
+        g_log_ring_len = 10;
+        log_ring_append("ABCDEFGHIJ", 10);
+        assert(g_log_ring_head == 5 && g_log_ring_len == 20);
+        assert(memcmp(g_log_ring + HUD_LOG_RING_CAP - 5, "ABCDE", 5) == 0);
+        assert(memcmp(g_log_ring, "FGHIJ", 5) == 0);
+        static char big_log[HUD_LOG_RING_CAP + 32];
+        memset(big_log, 'x', sizeof(big_log));
+        memcpy(big_log + sizeof(big_log) - 6, "TAILOK", 6);
+        log_ring_append(big_log, sizeof(big_log));
+        assert(g_log_ring_head == 0 && g_log_ring_len == HUD_LOG_RING_CAP);
+        assert(memcmp(g_log_ring + HUD_LOG_RING_CAP - 6, "TAILOK", 6) == 0);
     }
 
     printf("test_hud_bridge: ALL TESTS PASSED\n");

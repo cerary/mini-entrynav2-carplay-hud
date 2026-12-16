@@ -56,7 +56,7 @@ say "package OK: $n files"
 if [ -z "$ROOT" ] && [ -x /lib/ld-linux-armhf.so.3 ]; then
     missing=$(LD_TRACE_LOADED_OBJECTS=1 LD_WARN=yes LD_BIND_NOW=yes \
         LD_LIBRARY_PATH=/usr/local/lib:/opt/hmi/lib:/usr/lib:/lib \
-        /lib/ld-linux-armhf.so.3 "$here/$LIB" 2>&1 | grep -E 'not found|undefined symbol')
+        /lib/ld-linux-armhf.so.3 "$here/$LIB" 2>&1 | grep -E 'not found|undefined symbol' || true)
     [ -z "$missing" ] || die "head unit lacks required symbols:
 $missing"
     say "libraries OK"

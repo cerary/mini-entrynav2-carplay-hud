@@ -25,7 +25,7 @@
 #include "hud_ctl_client.hpp"
 #include "hud_storage.hpp"
 
-#define CHUD_APP_VERSION "0.15.3 EntryNav2"
+#define CHUD_APP_VERSION "0.15.5 EntryNav2"
 
 namespace chud {
 
@@ -44,16 +44,17 @@ inline size_t utf8ToUtf16(const char* src, unsigned short* dst, size_t cap) {
         unsigned cp = 0;
         if (*p < 0x80) {
             cp = *p++;
-        } else if ((*p & 0xE0) == 0xC0 && p[1]) {
+        } else if ((*p & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
             cp = (static_cast<unsigned>(p[0] & 0x1F) << 6) |
                  static_cast<unsigned>(p[1] & 0x3F);
             p += 2;
-        } else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) {
+        } else if ((*p & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
             cp = (static_cast<unsigned>(p[0] & 0x0F) << 12) |
                  (static_cast<unsigned>(p[1] & 0x3F) << 6) |
                  static_cast<unsigned>(p[2] & 0x3F);
             p += 3;
-        } else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) {
+        } else if ((*p & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 &&
+                   (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
             cp = '?';
             p += 4;
         } else {
@@ -336,6 +337,7 @@ public:
     }
 
     void emitBool(const ModelSink& sink, unsigned id, bool v) {
+        if (id >= 600) return;
         if (!cacheValid || cachedBool[id] != v || forceBoolModelId == id) {
             cachedBool[id] = v;
             sink.setBool(sink.ctx, id, v);
@@ -343,6 +345,7 @@ public:
     }
 
     void emitTextId(const ModelSink& sink, unsigned id, unsigned tid) {
+        if (id >= 600) return;
         if (!cacheValid || cachedTid[id] != tid) {
             cachedTid[id] = tid;
             sink.setTextId(sink.ctx, id, tid);
@@ -427,6 +430,43 @@ public:
     }
 };
 
+// Stand-in bmw::Runnable slot carrying an immutable lifecycle generation token.
+// vptr stays at byte offset 0 to match EntryNav2 bmw::Runnable ABI; stale callbacks
+// still queued in HmiMain3D's IDispatcher across onFinalize -> onInit are discarded.
+struct StandInRunnable {
+    void**   vptr;
+    uint32_t gen;
+};
+
+inline uint32_t nextLifecycleGen(uint32_t cur) {
+    uint32_t next = cur + 1u;
+    return next == 0u ? 1u : next;
+}
+
+template <unsigned N>
+struct RunnableRing {
+    StandInRunnable slots[N];
+    unsigned        next;
+
+    void bindVtbl(void** vtbl) {
+        for (unsigned i = 0; i < N; ++i) {
+            slots[i].vptr = vtbl ? (vtbl + 2) : NULL;
+        }
+    }
+
+    StandInRunnable* alloc(uint32_t gen) {
+        StandInRunnable* s = &slots[next % N];
+        next = (next + 1u) % N;
+        s->gen = gen;
+        return s;
+    }
+
+    static bool matches(const void* self, uint32_t activeGen) {
+        const StandInRunnable* r = static_cast<const StandInRunnable*>(self);
+        return r != NULL && activeGen != 0u && r->gen == activeGen;
+    }
+};
+
 #ifndef CHUD_HOST_TEST
 namespace {
 
@@ -434,23 +474,22 @@ pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 bmw::PluginApp* g_app = NULL;
 Controller      g_ctl;
 bool            g_workArmed = false;
+uint32_t        g_lifecycleGen = 0;
 
-struct StandInRunnable { void** vptr; };
 void runnableNoop(void*) {}
 
-void initRunnable(StandInRunnable& r, void** vtbl, void (*run)(void*)) {
+void initRunnableVtbl(void** vtbl, void (*run)(void*)) {
     void** base = reinterpret_cast<void**>(dlsym(RTLD_DEFAULT, "_ZTVN3bmw8RunnableE"));
     if (base) memcpy(vtbl, base, 5 * sizeof(void*));
     else { vtbl[0] = NULL; vtbl[1] = NULL; }
     vtbl[2] = reinterpret_cast<void*>(&runnableNoop);
     vtbl[3] = reinterpret_cast<void*>(&runnableNoop);
     vtbl[4] = reinterpret_cast<void*>(run);
-    r.vptr = vtbl + 2;
 }
 
-StandInRunnable g_workRunnable;
+RunnableRing<8> g_workRing;
 void* g_workVtbl[5];
-StandInRunnable g_stableRunnable;
+RunnableRing<4> g_stableRing;
 void* g_stableVtbl[5];
 void* g_vtbl[2 + kVtblSlots];
 
@@ -477,22 +516,28 @@ ModelSink makePluginSink(bmw::PluginApp* app) {
 }
 
 void armWorkLocked(bmw::PluginApp* app, unsigned delayMs) {
-    if (!app || delayMs == 0 || g_workArmed) return;
+    if (!app || delayMs == 0 || g_workArmed || g_lifecycleGen == 0) return;
     g_workArmed = true;
-    app->post(reinterpret_cast<bmw::Runnable*>(&g_workRunnable), delayMs);
+    StandInRunnable* r = g_workRing.alloc(g_lifecycleGen);
+    app->post(reinterpret_cast<bmw::Runnable*>(r), delayMs);
 }
 
-void stableRun(void*) {
-    if (!g_app) return;
+void stableRun(void* self) {
     pthread_mutex_lock(&g_mu);
-    g_ctl.markStableIfDue();
+    if (g_app && RunnableRing<4>::matches(self, g_lifecycleGen)) {
+        g_ctl.markStableIfDue();
+    }
     pthread_mutex_unlock(&g_mu);
 }
 
-void workRun(void*) {
-    bmw::PluginApp* app = g_app;
-    if (!app) return;
+void workRun(void* self) {
     pthread_mutex_lock(&g_mu);
+    bmw::PluginApp* app = g_app;
+    if (!app || !RunnableRing<8>::matches(self, g_lifecycleGen)) {
+        if (!app) g_workArmed = false;
+        pthread_mutex_unlock(&g_mu);
+        return;
+    }
     g_workArmed = false;
     g_ctl.saveIfDirty();
     if (!g_ctl.cacheValid || g_ctl.focusedState != 0 ||
@@ -580,12 +625,16 @@ bool appOnInit(bmw::PluginApp* self) {
     bool ok = self->onInit();
     // Never call updateModel() synchronously inside onInit(); defer initial push via 1.5s Runnable.
     pthread_mutex_lock(&g_mu);
+    g_lifecycleGen = nextLifecycleGen(g_lifecycleGen);
     g_ctl.loadFromDisk();
     g_workArmed = false;
-    initRunnable(g_workRunnable, g_workVtbl, &workRun);
-    initRunnable(g_stableRunnable, g_stableVtbl, &stableRun);
+    initRunnableVtbl(g_workVtbl, &workRun);
+    initRunnableVtbl(g_stableVtbl, &stableRun);
+    g_workRing.bindVtbl(g_workVtbl);
+    g_stableRing.bindVtbl(g_stableVtbl);
     armWorkLocked(self, 1500);
-    self->post(reinterpret_cast<bmw::Runnable*>(&g_stableRunnable),
+    StandInRunnable* stableSlot = g_stableRing.alloc(g_lifecycleGen);
+    self->post(reinterpret_cast<bmw::Runnable*>(stableSlot),
                static_cast<unsigned>(kStableAfterS * 1000L));
     pthread_mutex_unlock(&g_mu);
 
@@ -600,8 +649,9 @@ void appOnError(bmw::PluginApp*, unsigned code, const bmw::BasicString<char>& te
 
 void appOnFinalize(bmw::PluginApp* self) {
     hlog(CHUD_DATA_DIR, "onFinalize");
-    g_app = NULL;
     pthread_mutex_lock(&g_mu);
+    g_lifecycleGen = nextLifecycleGen(g_lifecycleGen);
+    g_app = NULL;
     g_workArmed = false;
     g_ctl.saveIfDirty();
     pthread_mutex_unlock(&g_mu);
@@ -642,7 +692,13 @@ bmw::PluginApp* createApp(bmw::IDispatcher& dispatcher, const char* name,
 void destroyApp(void* app) {
     hlog(CHUD_DATA_DIR, "destroy(%p)", app);
     if (!app) return;
-    if (app == g_app) g_app = NULL;
+    pthread_mutex_lock(&g_mu);
+    if (app == g_app) {
+        g_lifecycleGen = nextLifecycleGen(g_lifecycleGen);
+        g_app = NULL;
+        g_workArmed = false;
+    }
+    pthread_mutex_unlock(&g_mu);
     void** vt = *reinterpret_cast<void***>(app);
     reinterpret_cast<void (*)(void*)>(vt[1])(app);
 }

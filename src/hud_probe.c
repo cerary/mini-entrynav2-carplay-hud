@@ -40,9 +40,36 @@ static uint16_t get_be16(const uint8_t *p) {
     return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
 }
 
+static void write_str_fd(int fd, const char *s) {
+    if (!s) return;
+    size_t n = 0;
+    while (s[n]) n++;
+    if (n > 0) {
+        ssize_t ignored = write(fd, s, n);
+        (void)ignored;
+    }
+}
+
+static void write_int_fd(int fd, int v) {
+    char buf[16];
+    char tmp[12];
+    int pos = 0, tn = 0;
+    unsigned uv = (v < 0) ? (unsigned)(-(long)v) : (unsigned)v;
+    if (v < 0) buf[pos++] = '-';
+    do { tmp[tn++] = (char)('0' + (uv % 10u)); uv /= 10u; } while (uv > 0u && tn < 12);
+    while (tn > 0 && pos < (int)sizeof(buf) - 1) buf[pos++] = tmp[--tn];
+    buf[pos] = '\0';
+    write_str_fd(fd, buf);
+}
+
 static void on_crash_sig(int sig) {
-    fprintf(stderr, "\n[CRASH] sig=%d stage=%s rx_count=%d\n", sig, g_stage ? g_stage : "?", g_rx_count);
-    fflush(stderr);
+    write_str_fd(STDERR_FILENO, "\n[CRASH] sig=");
+    write_int_fd(STDERR_FILENO, sig);
+    write_str_fd(STDERR_FILENO, " stage=");
+    write_str_fd(STDERR_FILENO, g_stage ? g_stage : "?");
+    write_str_fd(STDERR_FILENO, " rx_count=");
+    write_int_fd(STDERR_FILENO, g_rx_count);
+    write_str_fd(STDERR_FILENO, "\n");
     _exit(128 + sig);
 }
 

@@ -56,6 +56,7 @@ typedef struct {
 #define HUD_FUNC_IS_VISIBLE              0x0205 /* OpType 0x06: UWord instId */
 #define HUD_FUNC_SWITCH_VISIBILITY       0x020E /* OpType 0x08: UWord instIdOff, UWord instIdOn */
 #define HUD_FUNC_TEXTAREA_SET_TEXT       0x0210 /* OpType 0x06: UWord instId, MOSTString text ([0x01][ascii][0x00] or [0x00][utf16be][0x0000]) */
+#define HUD_FUNC_IMAGE_ADD_BITMAP        0x0215 /* OpType 0x08: CImageAddBitmap (UWord instId, bitmap payload) */
 #define HUD_FUNC_IMAGE_SET_LINE_COLOR    0x0218 /* OpType 0x00: UWord instId, UByte color */
 #define HUD_FUNC_IMAGE_SET_LINE_WIDTH    0x0219 /* OpType 0x08: UWord instId, UByte width */
 #define HUD_FUNC_IMAGE_SET_FILL_COLOR    0x021B /* OpType 0x08: UWord instId, UByte color */

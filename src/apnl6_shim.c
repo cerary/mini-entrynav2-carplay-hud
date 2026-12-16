@@ -31,11 +31,13 @@
 
 typedef int (*vmost_send_fn)(VMost_Msg_t *msg);
 typedef int (*vmost_connect_fn)(VMost_MsgReceivedCb msg_cb, void *user_data, uint8_t use_glib_mainloop);
+typedef int (*vmost_flush_fn)(uint16_t tgt_addr, uint8_t fblock_id, uint8_t inst_id, uint16_t func_id, uint32_t op_type);
 
 static volatile int g_is_apnl6 = 0;
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 static vmost_send_fn g_real_send = NULL;
 static vmost_connect_fn g_real_connect = NULL;
+static vmost_flush_fn g_real_flush = NULL;
 static VMost_MsgReceivedCb g_real_msg_cb = NULL;
 static void *g_real_user_data = NULL;
 static int g_obs_fd = -1;
@@ -47,6 +49,8 @@ static uint16_t g_frame_handles[MAX_TRACKED_FRAMES];
 static int g_frame_handle_count = 0;
 static uint16_t g_frame_insts[MAX_TRACKED_FRAMES];
 static int g_frame_inst_count = 0;
+static uint16_t g_last_draw_inst = 0;
+static uint8_t  g_pending_flush_acks = 0;
 
 static void send_dgram(const struct sockaddr_un *dst, const void *buf, size_t len) {
     if (g_obs_fd < 0 || !dst || !buf || len == 0) return;
@@ -177,6 +181,7 @@ static void do_init(void) {
     g_is_apnl6 = is_apnl6_process();
     g_real_send = (vmost_send_fn)dlsym(RTLD_NEXT, "vmostMostMsgSend");
     g_real_connect = (vmost_connect_fn)dlsym(RTLD_NEXT, "vmostConnect");
+    g_real_flush = (vmost_flush_fn)dlsym(RTLD_NEXT, "vmostMostPacketizerFlush");
     if (g_is_apnl6 && g_obs_fd < 0) {
         int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (fd >= 0) {
@@ -189,6 +194,12 @@ static void do_init(void) {
             strncpy(g_log_addr.sun_path, HUD_LOG_INGEST_SOCK_PATH, sizeof(g_log_addr.sun_path) - 1);
 
             g_obs_fd = fd;
+            HudOemEvent rst;
+            memset(&rst, 0, sizeof(rst));
+            rst.magic[0] = HUD_OEM_MAGIC_0;
+            rst.magic[1] = HUD_OEM_MAGIC_1;
+            rst.kind     = HUD_OEM_EV_RESET;
+            send_dgram(&g_obs_addr, &rst, sizeof(rst));
             char msg[128];
             int m = snprintf(msg, sizeof(msg), "[APNL6_SHIM] armed pid=%ld", (long)getpid());
             if (m > 0) send_dgram(&g_log_addr, msg, (size_t)m);
@@ -207,7 +218,7 @@ static void apnl6_shim_ctor(void) {
 
 static void shim_msg_cb(const VMost_Msg_t *msg, void *user_data) {
     if (g_is_apnl6 && msg && msg->fblock_id == HUD_FBLOCK_ID && msg->inst_id == HUD_INST_ID &&
-        (msg->op_type == 0x0Du || msg->op_type == 0x0Cu || msg->op_type == 0x0Fu)) {
+        (msg->op_type == 0x0Du || msg->op_type == 0x0Cu)) {
         if ((msg->func_id == HUD_FUNC_CREATE_INSTANCE || msg->func_id == HUD_FUNC_GET_INSTANCE) &&
             (msg->op_type == 0x0Du || msg->op_type == 0x0Cu) &&
             msg->data && msg->data_len >= 4) {
@@ -225,6 +236,7 @@ static void shim_msg_cb(const VMost_Msg_t *msg, void *user_data) {
                    msg->func_id == HUD_FUNC_RELEASE_INSTANCE ||
                    msg->func_id == HUD_FUNC_SWITCH_VISIBILITY ||
                    msg->func_id == HUD_FUNC_TEXTAREA_SET_TEXT ||
+                   msg->func_id == HUD_FUNC_IMAGE_ADD_BITMAP ||
                    msg->func_id == HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS) {
             HudOemEvent ack;
             memset(&ack, 0, sizeof(ack));
@@ -235,6 +247,25 @@ static void shim_msg_cb(const VMost_Msg_t *msg, void *user_data) {
             ack.obj_inst = (msg->data && msg->data_len >= 2) ? rd_be16(msg->data) : 0;
             ack.op_type  = (uint16_t)(msg->op_type & 0xFFFFu);
             send_dgram(&g_obs_addr, &ack, sizeof(ack));
+        } else if (msg->func_id == HUD_FUNC_TERMINAL_INTERFACE) {
+            int emit_flush_ack = 0;
+            pthread_mutex_lock(&g_track_mu);
+            if (g_pending_flush_acks > 0) {
+                g_pending_flush_acks--;
+                emit_flush_ack = 1;
+            }
+            pthread_mutex_unlock(&g_track_mu);
+            if (emit_flush_ack) {
+                HudOemEvent ack;
+                memset(&ack, 0, sizeof(ack));
+                ack.magic[0] = HUD_OEM_MAGIC_0;
+                ack.magic[1] = HUD_OEM_MAGIC_1;
+                ack.kind     = HUD_OEM_EV_HW_ACK;
+                ack.func_id  = HUD_FUNC_TERMINAL_INTERFACE;
+                ack.obj_inst = 0;
+                ack.op_type  = (uint16_t)(msg->op_type & 0xFFFFu);
+                send_dgram(&g_obs_addr, &ack, sizeof(ack));
+            }
         }
     }
     if (g_real_msg_cb) {
@@ -283,19 +314,25 @@ int vmostMostMsgSend(VMost_Msg_t *msg) {
             }
         } else if (msg->func_id == HUD_FUNC_SET_VISIBILITY && msg->data_len >= 3) {
             uint16_t obj_inst = rd_be16(msg->data);
+            pthread_mutex_lock(&g_track_mu);
+            g_last_draw_inst = 0;
+            pthread_mutex_unlock(&g_track_mu);
             if (track_is_frame_inst(obj_inst)) {
                 ev.kind     = HUD_OEM_EV_SET_VIS;
                 ev.obj_inst = obj_inst;
                 ev.val      = msg->data[2];
                 emit = 1;
-            } else if (msg->data[2] == 0 && obj_inst != 0) {
+            } else if (obj_inst != 0) {
                 ev.kind     = HUD_OEM_EV_CHILD_TOUCH;
                 ev.obj_inst = obj_inst;
-                ev.val      = 0;
+                ev.val      = msg->data[2];
                 emit = 1;
             }
         } else if (msg->func_id == HUD_FUNC_RELEASE_INSTANCE && msg->data_len >= 2) {
             uint16_t obj_inst = rd_be16(msg->data);
+            pthread_mutex_lock(&g_track_mu);
+            g_last_draw_inst = 0;
+            pthread_mutex_unlock(&g_track_mu);
             if (track_is_frame_inst(obj_inst)) {
                 track_remove_inst(obj_inst);
                 ev.kind     = HUD_OEM_EV_RELEASE;
@@ -305,20 +342,52 @@ int vmostMostMsgSend(VMost_Msg_t *msg) {
         } else if (msg->func_id == HUD_FUNC_SWITCH_VISIBILITY && msg->data_len >= 4) {
             uint16_t inst_off = rd_be16(msg->data);
             uint16_t inst_on  = rd_be16(msg->data + 2);
+            pthread_mutex_lock(&g_track_mu);
+            g_last_draw_inst = 0;
+            pthread_mutex_unlock(&g_track_mu);
             if (track_is_frame_inst(inst_off) || track_is_frame_inst(inst_on)) {
                 if (inst_on != 0) track_add_inst(inst_on);
                 ev.kind       = HUD_OEM_EV_SWITCH_VIS;
                 ev.obj_inst   = inst_off;
                 ev.extra_inst = inst_on;
                 emit = 1;
+            } else if (inst_off != 0 || inst_on != 0) {
+                ev.kind       = HUD_OEM_EV_CHILD_TOUCH;
+                ev.obj_inst   = inst_off;
+                ev.extra_inst = inst_on;
+                ev.val        = 1;
+                emit = 1;
             }
         } else if ((msg->func_id == HUD_FUNC_TEXTAREA_SET_TEXT ||
                     msg->func_id == HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS) && msg->data_len >= 2) {
             uint16_t obj_inst = rd_be16(msg->data);
+            pthread_mutex_lock(&g_track_mu);
+            g_last_draw_inst = 0;
+            pthread_mutex_unlock(&g_track_mu);
             if (obj_inst != 0 && !track_is_frame_inst(obj_inst)) {
                 ev.kind     = HUD_OEM_EV_CHILD_TOUCH;
                 ev.obj_inst = obj_inst;
                 emit = 1;
+            }
+        } else if ((msg->func_id == HUD_FUNC_IMAGE_ADD_BITMAP ||
+                    msg->func_id == HUD_FUNC_IMAGE_ADD_POLYGON ||
+                    msg->func_id == HUD_FUNC_IMAGE_ADD_CIRCLE ||
+                    msg->func_id == HUD_FUNC_IMAGE_ADD_CIRCLE_DIA) && msg->data_len >= 2) {
+            uint16_t obj_inst = rd_be16(msg->data);
+            if (obj_inst != 0 && !track_is_frame_inst(obj_inst)) {
+                int should_emit = 0;
+                pthread_mutex_lock(&g_track_mu);
+                if (g_last_draw_inst != obj_inst) {
+                    g_last_draw_inst = obj_inst;
+                    should_emit = 1;
+                }
+                pthread_mutex_unlock(&g_track_mu);
+                if (should_emit) {
+                    ev.kind     = HUD_OEM_EV_CHILD_TOUCH;
+                    ev.obj_inst = obj_inst;
+                    ev.val      = 1;
+                    emit = 1;
+                }
             }
         }
     }
@@ -327,6 +396,24 @@ int vmostMostMsgSend(VMost_Msg_t *msg) {
     int rc = g_real_send(msg);
     if (emit) {
         send_dgram(&g_obs_addr, &ev, sizeof(ev));
+    }
+    return rc;
+}
+
+int vmostMostPacketizerFlush(uint16_t tgt_addr, uint8_t fblock_id, uint8_t inst_id,
+                             uint16_t func_id, uint32_t op_type) {
+    ensure_init();
+    if (!g_real_flush) return -1;
+    if (g_is_apnl6 && fblock_id == HUD_FBLOCK_ID && inst_id == HUD_INST_ID) {
+        pthread_mutex_lock(&g_track_mu);
+        if (g_pending_flush_acks < 16) g_pending_flush_acks++;
+        pthread_mutex_unlock(&g_track_mu);
+    }
+    int rc = g_real_flush(tgt_addr, fblock_id, inst_id, func_id, op_type);
+    if (rc != 0 && g_is_apnl6 && fblock_id == HUD_FBLOCK_ID && inst_id == HUD_INST_ID) {
+        pthread_mutex_lock(&g_track_mu);
+        if (g_pending_flush_acks > 0) g_pending_flush_acks--;
+        pthread_mutex_unlock(&g_track_mu);
     }
     return rc;
 }

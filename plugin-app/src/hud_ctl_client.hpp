@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "hud_config.h"
@@ -169,17 +170,43 @@ inline bool sendCtlCommand(const char* sockPath, const char* cmdLine,
     }
 
     size_t used = 0;
-    struct pollfd rpfd;
-    rpfd.fd = fd;
-    rpfd.events = POLLIN;
-    rpfd.revents = 0;
-    if (poll(&rpfd, 1, timeoutMs) > 0 && (rpfd.revents & POLLIN)) {
+    struct timespec ts_now;
+    clock_gettime(CLOCK_MONOTONIC, &ts_now);
+    uint64_t deadline = static_cast<uint64_t>(ts_now.tv_sec) * 1000ULL +
+                        static_cast<uint64_t>(ts_now.tv_nsec) / 1000000ULL +
+                        static_cast<uint64_t>(timeoutMs > 0 ? timeoutMs : 1);
+    while (used + 1 < respCap) {
+        clock_gettime(CLOCK_MONOTONIC, &ts_now);
+        uint64_t now = static_cast<uint64_t>(ts_now.tv_sec) * 1000ULL +
+                       static_cast<uint64_t>(ts_now.tv_nsec) / 1000000ULL;
+        if (now >= deadline) break;
+        int rem = static_cast<int>(deadline - now);
+        struct pollfd rpfd;
+        rpfd.fd = fd;
+        rpfd.events = POLLIN;
+        rpfd.revents = 0;
+        int prc = poll(&rpfd, 1, rem);
+        if (prc < 0 && errno == EINTR) continue;
+        if (prc <= 0 || !(rpfd.revents & (POLLIN | POLLHUP))) break;
+        bool eof_or_nl = false;
         while (used + 1 < respCap) {
             ssize_t rn = recv(fd, respBuf + used, respCap - 1 - used, MSG_DONTWAIT);
-            if (rn <= 0) break;
-            used += static_cast<size_t>(rn);
-            if (memchr(respBuf, '\n', used) != NULL) break;
+            if (rn > 0) {
+                used += static_cast<size_t>(rn);
+                if (memchr(respBuf, '\n', used) != NULL) { eof_or_nl = true; break; }
+            } else if (rn == 0) {
+                eof_or_nl = true;
+                break;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            } else if (errno == EINTR) {
+                continue;
+            } else {
+                eof_or_nl = true;
+                break;
+            }
         }
+        if (eof_or_nl) break;
     }
     respBuf[used] = '\0';
     close(fd);

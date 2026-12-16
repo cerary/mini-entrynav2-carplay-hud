@@ -144,7 +144,7 @@ void rgd_state_reset_route(RgdState *st);
  * Returns 1 if state changed, 0 otherwise. */
 int rgd_state_ingest(RgdState *st, const uint8_t *buf, size_t len, uint64_t now_ms);
 
-/* Returns 1 if HUD should currently display navigation (honoring 800ms reroute debounce). */
+/* Returns 1 if HUD should currently display navigation (honoring 2500ms reroute debounce). */
 int rgd_state_should_show(const RgdState *st, uint64_t now_ms);
 
 /* Build complete OEM HUD frame for given canvas dimensions (default icon 120x72, lane 184x17). */
