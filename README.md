@@ -205,14 +205,14 @@ hud-port/
 #### 4. [`src/apnl6_shim.c`](src/apnl6_shim.c) → `apnl6-hud-shim.so`（可选，中规原厂导航避让）
 只读 `LD_PRELOAD` 旁听库（不修改原厂任何报文、不启线程、不落盘，仅对 `/opt/navi/asia_navi/apnl6` 生效）：
 - 自动从 `0x0200 CCreateInstance (type == 0x08 HUD_TYPE_FRAME)` / `0x0201 CGetInstance ("TopFrame*")` 及回包学习 `TopFrame`/`TopFrame2`（测速拍照预警）/`TopFrame3` 精确 `InstanceID`；
-- 在调用原厂 `vmostMostMsgSend()` 之后，通过非阻塞 `/tmp/hud_oem_obs.sock` 上报顶层 Frame 显隐、子控件触碰及 `vmostd` `0x0C/0x0D/0x0F` 硬件回执，驱动 `hud_bridge` 零重叠退让与毫秒级恢复；无原厂导航车型无需加载。
+- 在调用原厂 `vmostMostMsgSend()` 与 `vmostMostPacketizerFlush()` 之后，通过非阻塞 `/tmp/hud_oem_obs.sock` 上报顶层 Frame 显隐、子控件触碰及 `vmostd` `0x0C/0x0D`（含 `MHP 0x0300` 刷包）硬件回执，驱动 `hud_bridge` 零重叠退让与毫秒级恢复；无原厂导航车型无需加载。
 
 #### 5. [`plugin-app/`](plugin-app/) → `CarPlayHudApp`（原生中控设置 PluginApp，可选）
 基于 EntryNav2 原生 C++98 `bmw::PluginApp` 框架开发的车机中控设置应用（运行于 `HmiMain3D`），无需手机或电脑连接即可直接在车内旋钮/触屏调校 HUD：
 - **架构与车机安全设计**：
   - **纯原生 MINI RHMI 控件**：严格复用原厂列表、勾选框、按钮与分割线风格，视觉与操控手感与原车系统一致；
   - **零 MOST I/O、后台零轮询**：不链接 `libvmost*`，离开页面回到后台后定时完全休眠（仅在页面聚焦或点击操作时经 `<= 30 ms` 非阻塞 `/tmp/hud_ctl.sock` 同步；停留在「运行状态与维护」页时按 `2 s` 刷新，5 秒预览倒计时按 `1 s` 刷新，配置变更 `500 ms` 防抖原子写盘），并采用脏差分缓存避免无效 Etch RPC 重绘；
-  - **中文动态状态渲染**：针对 EntryNav2 `PluginApp::updateModel(id, const char*)` 仅按 Latin-1 解析的问题，动态状态行改用原厂 UTF-16 `bmw::BasicString<unsigned short>` 符号（`_ZN3bmw9PluginApp11updateModelEjRKNS_11BasicStringItEE`），清晰展示 `HUD：v0.15.3 · 已持久安装` 与 `CarPlay：已收到 N 条`；
+  - **中文动态状态渲染**：针对 EntryNav2 `PluginApp::updateModel(id, const char*)` 仅按 Latin-1 解析的问题，动态状态行改用原厂 UTF-16 `bmw::BasicString<unsigned short>` 符号（`_ZN3bmw9PluginApp11updateModelEjRKNS_11BasicStringItEE`），清晰展示 `HUD：v0.15.5 · 已持久安装` 与 `CarPlay：已收到 N 条`；
   - **安全熔断、配置自动迁移与多插件共存**：内置 `app-guard`（连续 3 次启动未稳定运行满 120 秒自动禁用插件）与 `/var/local/data/CarPlayHudApp/app.disable` 应急开关；生命周期日志写入 `/var/local/data/CarPlayHudApp/carplay-hud-app.log`（自动 `256 KB` 轮转）；自动迁移旧版 `hud.conf` 废弃参数（如旧色槽 `5/6`、`arc_poly_compat=1`、`force_ascii=1`）；资源与连接 ID 独立分配（`connector=213`、`focus=32754`、`weight=215`、`image=57001`），与 `EntryAad`（`210`）及 `JCW Gauge`（`211`）完全零冲突共存。
 - **5 大页面与功能一览**：
   1. **入口与首页（`CarPlay HUD`）**：位于「MINI 互联应用 → 智能手机应用」，带纯 Python 标准库生成的 `63×54` 单色 MINI F56 弹出式 HUD 图标；提供 **CarPlay HUD 投屏总开关**、四大子页入口与底部实时桥接状态。
@@ -247,7 +247,7 @@ export RUNTIME_TAR=/path/to/entrynav2/runtime.tar
 ```
 
 `build.sh` 会依次执行：
-1. 主机端编译并运行全部 5 套单元测试（`-Wall -Wextra -Werror`）：`tests/test_hud_render.c`、`tests/test_hud_bridge.c`（19 组用例）、`tests/test_obd_probe.c`、`plugin-app/tests/test_hud_app_host.cpp`（C++98）与 `plugin-app/tests/test_hud_app_resources.py`；
+1. 主机端编译并运行全部 5 套单元测试（`-Wall -Wextra -Werror`）：`tests/test_hud_render.c`、`tests/test_hud_bridge.c`（41 组用例）、`tests/test_obd_probe.c`、`plugin-app/tests/test_hud_app_host.cpp`（C++98）与 `plugin-app/tests/test_hud_app_resources.py`；
 2. 使用 `zig cc -target arm-linux-gnueabihf.2.15 -mcpu=cortex_a15+neon` 编译 `hud_probe`、`carplay-shim.so`、`apnl6-hud-shim.so`、`rgd_listen`、`hud_bridge` 与 `obd_probe`；
 3. 运行 `tests/check_diagnostic_assets.py` 校验核心桥接与探针零落盘日志约束，并检查 ELF 架构（ARM EABI5 hard-float）与 GLIBC 符号版本（仅依赖 `GLIBC_2.4` / `2.7`）；
 4. 若检测到 `RUNTIME_TAR`，自动调用 `plugin-app/toolchain/hud_app_arm.py` 编译 `libCarPlayHudApp.so`、生成 RHMI 资源包、执行离线动态依赖与符号逐项校验，并输出 `build/CarPlayHudApp.tar`。
@@ -258,11 +258,11 @@ export RUNTIME_TAR=/path/to/entrynav2/runtime.tar
 
 > **安全铁律**：**绝对不要在根分区 `/` 处于 `rw`（读写）状态时熄火断电！** 无论哪种方式，**都务必先用纯内存模式试跑验证核心桥接，确认本车兼容后再做持久化安装。**
 >
-> **升级提示（从 `v0.14.x` 升级用户）**：如需使用中控设置 App（`CarPlayHudApp`），**请务必同时将核心桥接更新至 `v0.15.3`**（`v0.14.11` 的 `hud_bridge` 不含 `/tmp/hud_ctl.sock` 控制接口，设置页会显示「桥接服务未运行」）。
+> **升级提示（从 `v0.14.x` / `v0.15.3` 升级用户）**：建议**同时更新核心桥接包与中控设置 App 至 `v0.15.5`**（`v0.14.11` 不含 `/tmp/hud_ctl.sock` 控制接口；`v0.15.5` 同时升级了 `apnl6-hud-shim.so` `MHP 0x0300` 刷包回执拦截与 `CarPlayHudApp` 跨生命周期定时器保护）。
 
 ### 1. 核心桥接：下载 Release 免编译直刷包（普通用户推荐）
 
-不想配置 Zig 交叉编译环境的普通用户，可直接到 **[Releases 最新稳定版](https://github.com/cerary/mini-entrynav2-carplay-hud/releases/latest)** 下载预编译核心包 **`mini-carplay-hud-v0.15.3-entrynav2-armhf.tar.gz`**（仅含 4 个已 strip 的 ARMv7 核心二进制、systemd 模板与一键脚本 `try-ram.sh` / `install.sh` / `uninstall.sh`，不含任何原厂闭源库）。
+不想配置 Zig 交叉编译环境的普通用户，可直接到 **[Releases 最新版](https://github.com/cerary/mini-entrynav2-carplay-hud/releases/latest)** 下载预编译核心包 **`mini-carplay-hud-v0.15.5-entrynav2-armhf.tar.gz`**（仅含 4 个已 strip 的 ARMv7 核心二进制、systemd 模板与一键脚本 `try-ram.sh` / `install.sh` / `uninstall.sh`，不含任何原厂闭源库）。
 
 > **⚠️ 版本兼容性提示**：Release 预编译包基于 **2021 MINI F56 JCW（EntryNav2 / 固件 `202005181837` / 光学 MOST HUD `0x82/0x00`）** 编译并实车验证。**如果你的车机版本、固件或地区版本不同，务必先执行 `sh try-ram.sh` 内存无痕试跑，或按第六节使用你自己车机的 `/usr/local/lib/` 自行编译。** 脚本内置动态链接库预检，不兼容会自动中止且不改动系统分区。
 
@@ -270,11 +270,11 @@ export RUNTIME_TAR=/path/to/entrynav2/runtime.tar
 
 ```sh
 # 1. 在电脑终端将下载好的核心直刷包传到车机 /tmp
-scp mini-carplay-hud-v0.15.3-entrynav2-armhf.tar.gz root@169.254.1.0:/tmp/
+scp mini-carplay-hud-v0.15.5-entrynav2-armhf.tar.gz root@169.254.1.0:/tmp/
 
 # 2. SSH 登录车机并解压
 ssh root@169.254.1.0
-cd /tmp && tar -xzf mini-carplay-hud-v0.15.3-entrynav2-armhf.tar.gz
+cd /tmp && tar -xzf mini-carplay-hud-v0.15.5-entrynav2-armhf.tar.gz
 cd /tmp/mini-carplay-hud
 
 # 3. 【强烈推荐先做】纯内存无痕试跑（不改动只读分区，熄火/重启即恢复原厂）
@@ -296,15 +296,15 @@ reboot
 
 ### 2. 原生中控设置 App（`CarPlayHudApp`，可选）
 
-完成 `v0.15.3` 核心桥接部署并验证后，可直接从 **[Releases 最新稳定版](https://github.com/cerary/mini-entrynav2-carplay-hud/releases/latest)** 下载 **`CarPlayHudApp-v0.15.3-entrynav2-armhf.tar`**（或使用第六节自行编译生成的 `build/CarPlayHudApp.tar`）：
+完成 `v0.15.5` 核心桥接部署并验证后，可直接从 **[Releases 最新版](https://github.com/cerary/mini-entrynav2-carplay-hud/releases/latest)** 下载 **`CarPlayHudApp-v0.15.5-entrynav2-armhf.tar`**（或使用第六节自行编译生成的 `build/CarPlayHudApp.tar`）：
 
 ```sh
 # 1. 在电脑终端将 CarPlayHudApp 包传至车机 /tmp
-scp CarPlayHudApp-v0.15.3-entrynav2-armhf.tar root@169.254.1.0:/tmp/
+scp CarPlayHudApp-v0.15.5-entrynav2-armhf.tar root@169.254.1.0:/tmp/
 
 # 2. SSH 登录车机并解压（压缩包内自带顶层 CarPlayHudApp/ 目录）
 ssh root@169.254.1.0
-cd /tmp && tar -xf CarPlayHudApp-v0.15.3-entrynav2-armhf.tar
+cd /tmp && tar -xf CarPlayHudApp-v0.15.5-entrynav2-armhf.tar
 
 # 3. 执行安装脚本（自带清单完整性校验、动态符号预检，写后自动 sync 并恢复 / 为 ro）
 cd /tmp/CarPlayHudApp && sh install.sh
@@ -369,7 +369,8 @@ systemctl start CARPLAY.service
 
 | 版本 / 提交 | 核心优化与改进项 |
 |---|---|
-| **`v0.15.3`**（当前稳定版） | • **新增原生 MINI 中控圆屏设置 App（`CarPlayHudApp` PluginApp）**：在 `plugin-app/` 下从零实现 C++98 原生 EntryNav2 `bmw::PluginApp`，进入「MINI 互联应用 → 智能手机应用 → CarPlay HUD」即可免 SSH 实时调整 **投屏总开关、显示内容（多车道/路名/距离/原厂避让）、显示颜色、显示布局（复合大图/原厂分栏/极简大箭头）、5 秒风挡预览** 与 **运行状态/会话重置/恢复默认**；零 MOST I/O、后台零轮询、脏差分刷新，内置 3 次未满 120 秒崩溃熔断保护（`app-guard`）与 `app.disable` 开关，独立共存 ID 与 `JCW Gauge` 同屏零冲突。<br>• **实车 + `apnnavc` 11 槽色板校准与平滑硬件圆弧**：实车逐槽验证 MINI F56 光学 HUD `0x82/0x00` 色板，底层自动屏蔽不可见挖空槽 `0x09`/`0x0A`，将设置页收敛为高辨识度三主色（`纯白 0x04` / `经典橙 0x0B` / `原厂绿 0x02`）与三辅路色（`灰色 0x03` / `原厂绿 0x02` / `隐藏 0x00`），默认保持原生 `0x021E` 平滑硬件圆弧（`arc_poly_compat=0`），并自动迁移旧版 `hud.conf` 废弃项。<br>• **动态配置通道、UTF-16 状态与专属图标**：新增共享 `include/hud_config.h`、原子持久化 `/var/local/data/CarPlayHudApp/hud.conf`、非阻塞 `/tmp/hud_ctl.sock` 控制协议（`GET_STATUS`/`SET`/`PREVIEW`/`PREVIEW_STOP`/`RESET_HUD`/`RESET_DEFAULTS`）及 `hud_bridge --ctl <CMD>` POSIX 客户端（适配 BusyBox 无 `nc -U`）；动态中文状态行采用 EntryNav2 原生 UTF-16 `BasicString<unsigned short>` 渲染（显示 `HUD：v0.15.3 · 已持久安装` / `CarPlay：已收到 N 条`）；`res/make_icon.py` 纯 Python 标准库 6× 超采样生成 `63×54` 单色 MINI F56 弹出式 HUD 图标。<br>• **只读双通道探测与全量测试**：新增严格只读 `obd_probe`（HSFZ + MOST `0x06/0xF0`）；`test_hud_bridge.c` 扩充至 **19 组**用例，`build.sh` 集成 5 套主机单测与可选 `RUNTIME_TAR` 离线 ABI 校验打包 `CarPlayHudApp.tar`；2021 MINI F56 JCW 实车验证核心桥接与中控设置 App 均稳定正常。 |
+| **`v0.15.5`**（当前最新版） | • **原厂电子眼清屏 `MHP 0x0300` 刷包回执秒级恢复（消除 `1500 ms` 超时等待）**：对照原厂 `apnnavc` 反汇编确认 F56 光学 HUD 对封包类 `OpType=0x08`（`0x0204`/`0x020E`/`0x0220`）不返回独立 `0x0D` 回执，而是在 `vmostMostPacketizerFlush()` 后统一返回 `func=0x0300 op=0x0D`；`apnl6-hud-shim.so` 新增拦截 `vmostMostPacketizerFlush` 精确配对原厂刷包回执，`hud_bridge` 同步追踪自身 `inflight_flush` 过滤自发回执，在原厂电子眼消失后直接进入 `60 ms` 合并窗口快速恢复。<br>• **共享 `TopFrame` / 多图层事件驱动避让全链路加固**：支持多原厂 Frame 叠加计数、共享 `TopFrame` 被 CarPlay 隐藏控件主动 `0x0204(inst, 1)` 放行、~`50 ms` 准备窗 `hud_session_close` 保护、`apnl6` 重启 `HUD_OEM_EV_RESET` 自愈、`0x020E` `inst_off=0x0000` 回执匹配与双缓冲 `icon_front` 同步、`0x0215`（`CImageAddBitmap`）子控件识别与外部 `ErrorAck` 过滤、运行期动态切换 `oem_yield` 即时对齐，以及隐藏文本控件零冗余 `0x0210` 写入。<br>• **`CarPlayHudApp` 跨生命周期安全与 `carplay-shim.so` 加固**：`CarPlayHudApp` 引入带不可变代数令牌的 `RunnableRing` 隔离 `HmiMain3D` `onFinalize -> onInit` 残留定时器，补齐 `writeFileAtomically` 全链路 I/O 校验与进程相对 `monoSec()` 防 32 位溢出；`carplay-shim.so` 加固互斥锁/原子标志、`SOCK_CLOEXEC`+`MSG_NOSIGNAL` 并将无线 iAP2 `StartRouteGuidanceUpdates` 重试上限提升至 5 次；`CARPLAY.service` 持久化 drop-in 移除 `/tmp/carplay_rgd.sock` 启动竞态门槛。<br>• **回归测试扩充**：`test_hud_bridge.c` 扩充至 **41 组**场景并新增 `RunnableRing` / 原子写盘单测，全套 C/C++ 主机单测通过 ASan/UBSan 零告警校验。 |
+| **`v0.15.3`** | • **新增原生 MINI 中控圆屏设置 App（`CarPlayHudApp` PluginApp）**：在 `plugin-app/` 下从零实现 C++98 原生 EntryNav2 `bmw::PluginApp`，进入「MINI 互联应用 → 智能手机应用 → CarPlay HUD」即可免 SSH 实时调整 **投屏总开关、显示内容（多车道/路名/距离/原厂避让）、显示颜色、显示布局（复合大图/原厂分栏/极简大箭头）、5 秒风挡预览** 与 **运行状态/会话重置/恢复默认**；零 MOST I/O、后台零轮询、脏差分刷新，内置 3 次未满 120 秒崩溃熔断保护（`app-guard`）与 `app.disable` 开关，独立共存 ID 与 `JCW Gauge` 同屏零冲突。<br>• **实车 + `apnnavc` 11 槽色板校准与平滑硬件圆弧**：实车逐槽验证 MINI F56 光学 HUD `0x82/0x00` 色板，底层自动屏蔽不可见挖空槽 `0x09`/`0x0A`，将设置页收敛为高辨识度三主色（`纯白 0x04` / `经典橙 0x0B` / `原厂绿 0x02`）与三辅路色（`灰色 0x03` / `原厂绿 0x02` / `隐藏 0x00`），默认保持原生 `0x021E` 平滑硬件圆弧（`arc_poly_compat=0`），并自动迁移旧版 `hud.conf` 废弃项。<br>• **动态配置通道、UTF-16 状态与专属图标**：新增共享 `include/hud_config.h`、原子持久化 `/var/local/data/CarPlayHudApp/hud.conf`、非阻塞 `/tmp/hud_ctl.sock` 控制协议（`GET_STATUS`/`SET`/`PREVIEW`/`PREVIEW_STOP`/`RESET_HUD`/`RESET_DEFAULTS`）及 `hud_bridge --ctl <CMD>` POSIX 客户端（适配 BusyBox 无 `nc -U`）；动态中文状态行采用 EntryNav2 原生 UTF-16 `BasicString<unsigned short>` 渲染（显示 `HUD：v0.15.3 · 已持久安装` / `CarPlay：已收到 N 条`）；`res/make_icon.py` 纯 Python 标准库 6× 超采样生成 `63×54` 单色 MINI F56 弹出式 HUD 图标。<br>• **只读双通道探测与全量测试**：新增严格只读 `obd_probe`（HSFZ + MOST `0x06/0xF0`）；`test_hud_bridge.c` 扩充至 **19 组**用例，`build.sh` 集成 5 套主机单测与可选 `RUNTIME_TAR` 离线 ABI 校验打包 `CarPlayHudApp.tar`；2021 MINI F56 JCW 实车验证核心桥接与中控设置 App 均稳定正常。 |
 | **`v0.14.11`** | • **原厂共享 `TopFrame` 预警精准退让（彻底消除图标套框与距离重叠）**：实车抓包确认中规 `apnl6` 弹出“限速摄像头”等预警时复用共享 `TopFrame (0x0001)`，仅改写 `0x0002` 文字与 `0x0005/0x0006` 其中一块图标缓冲；`hud_bridge` 现记录原厂近 2 秒内写入的子控件，在共享 `TopFrame` 触发 `HUD_OEM_YIELD` 时自动隐藏原厂未碰的 CarPlay 残留控件（`0x0003` 距离、`0x0004` 单位、`0x0009/0x000a` 车道线及另一块双缓冲图标），完整保留原厂预警画面，退下后再全量恢复。<br>• **硬件回执驱动的毫秒级恢复（取代固定延时盲等）**：`apnl6-hud-shim.so` 改为先执行 `g_real_send()` 再发通知（根治 `vis=0/1` 发送竞态），新增共享子控件触碰事件（`HUD_OEM_EV_CHILD_TOUCH`）并在 `shim_msg_cb` 直接转发 `vmostd` 发回给 `apnl6` 的 `0x0C/0x0D/0x0F` 硬件回执（`HUD_OEM_EV_HW_ACK`）；`hud_bridge` 维护每槽位自发在途计数，收到原厂清屏回执后 `60 ms` 合并秒恢复（子控件触碰回执 `200 ms` 合并防抢跑，另设 `1500 ms` 兜底超时）；路名/动作变化时自动自愈 `TopFrame` 可见性，`CREATE_INSTANCE` 等待扩至 `4500 ms` 杜绝重复建链。<br>• **协议合规与 SSH 管道退出加固**：修正 `0x021C FillMode` 严格限定在原厂 `{2, 3}`；`hud_probe --stream-logs` 增加 `SIGHUP`、父进程退出与 `stdout` `POLLHUP\|POLLERR` 监听，防止 SSH 断开时残留进程拖超时 EntryNav2 `sshd@*.service` 触发 `ResetManager` 重启；实车不插线连续运行 50+ 分钟零重启、零 HUD 消失验证通过；`test_hud_bridge.c` 扩充至 **16 组**回归单测。 |
 | **`v0.13.42`** | • **根治 `CARPLAY` 断连/重连潜在崩溃（`carplay-shim.so`）**：通过原厂 `ICinemoIAP_AddRef` / `ICinemoIAP_Release` 持有正式 COM 引用计数，彻底消除 `CARPLAY` 经 vtable 释放 `ICinemoIAP*` 后后台线程调用 `StartRouteGuidanceUpdates` 的 Use-After-Free 风险；将后台 `StartRGD` 改为基于 `CLOCK_MONOTONIC` 的非阻塞状态机避免队列阻塞丢包；支持解析已有 `0x001E` 的真实 `ComponentID` 并在全部导出入口校验 `CARPLAY` 进程。<br>• **无原厂导航车型全链路协议对齐**：新增 `0x82/0x00` 逻辑地址 `0xFFFF` 自动发现；修正 MHP 建链报文为原厂 `0xF1/0x05 func=0x0000 op=0x0C` 并补齐 `0xF1/0x06` 监听；对照原厂 `apnnavc` 修复 `0x022B FRAME_ADD_ITEM` 载荷为 `[frame_id, item_id, 0x00, role]` 与 `HUD_TYPE_TEXTAREA = 0x01`；将 `0x0204`/`0x020E`/`0x0219`/`0x021D`/`0x021E`/`0x0220` 统一对齐原厂 `op=0x08` (`START_RESULT`)，显著降低 MOST 回包负载；`hud_probe --test-draw` 新增只读 `0x0C01 CHUDSelection` 诊断。<br>• **桥接与旁听稳定性加固（`hud_bridge` / `apnl6-hud-shim.so`）**：`apnl6-hud-shim.so` 改为 `pthread_once` 初始化、有界自清理 handle/inst 表并新增 `0x0201 CGetInstance` 监听；`hud_bridge` 隔离开启会话期间可选控件 `0x0F Error`、补齐 `vmost_fd` `POLLERR\|POLLHUP` 防空转与 `0x020E` 完整避让状态机、缩短建链等待、消除首帧空画布闪烁并完善 `0x0C04 0×0` 告警与失败退出 socket 清理。<br>• **通用开机自启与安全重启**：`systemd/hud-bridge*.service` 切换为 `WantedBy=multi-user.target` 兼容无原厂导航车型；文档补全 `CARPLAY.service` `KillMode=none` 安全重启步骤；`test_hud_bridge.c` 扩充至 10 组回归单测。 |
 | **`v0.13.32`** | • **原厂导航 / 测速预警精准避让（`apnl6-hud-shim.so`）**：新增极简只读 `LD_PRELOAD` 旁听库（`src/apnl6_shim.c`、`include/hud_oem_obs.h`），被动拦截 EntryNav2 中规导航 `apnl6` 的 `vmostConnect()` 与 `vmostMostMsgSend()`；自动从 `0x0200 CCreateInstance (type=0x08 HUD_TYPE_FRAME)` + `ResultAck` 学习顶层原厂 Frame（`TopFrame`、`TopFrame2` 测速拍照预警、`TopFrame3` 路口视图）的精确 `InstanceID`，完全过滤子控件干扰，并通过非阻塞 Unix Socket `/tmp/hud_oem_obs.sock` 毫秒级通知 `hud_bridge` 让屏停画与自动整帧恢复。<br>• **纯事件驱动与精简去冗余（`hud_bridge`）**：彻底移除失效的 `0x0205 CIsVisible` 轮询（`--poll-vis`）、12 秒空闲全量强刷、死保活时间戳与 15 秒盲猜超时恢复；OEM 避让状态独立于 `HudSession`，CarPlay 重连或路线结束不丢状态；高速无更新时零总线发包。<br>• **车机全链路零日志落盘**：`hud_bridge` 仅使用固定 64 KB 内存环形缓冲 + `/tmp/hud_log.sock` 按需流式回传，`systemd` 模板均设 `StandardOutput/Error=null`；新增 `tests/check_diagnostic_assets.py` 编译期自动校验。<br>• **部署模板与单测**：新增 `systemd/apnl6.service.d/` 临时与持久化 drop-in（带 3 次异常重启退回保护），同步更新 `build.sh` 与宿主机 C 单测 `tests/test_hud_bridge.c`。 |
