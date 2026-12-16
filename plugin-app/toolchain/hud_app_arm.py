@@ -74,6 +74,20 @@ def ifs_tool() -> str:
     return str(tool)
 
 
+def strip_tool() -> str:
+    tool = os.environ.get("STRIP") or shutil.which("llvm-strip")
+    if not tool:
+        cand = Path(elf_tool()).with_name("llvm-strip")
+        if cand.exists():
+            tool = str(cand)
+    if not tool:
+        hb = next(iter(sorted(Path("/opt/homebrew/opt").glob("llvm*/bin/llvm-strip"))), None)
+        if hb:
+            tool = str(hb)
+    need(bool(tool), "set STRIP to llvm-strip")
+    return str(tool)
+
+
 def deps(path: Path) -> list:
     out = subprocess.check_output([elf_tool(), "-dW", str(path)], text=True)
     need("RPATH" not in out and "RUNPATH" not in out, "unexpected RPATH/RUNPATH")
@@ -118,6 +132,8 @@ def verify_so(path: Path, work: Path) -> None:
     missing = uses - defs
     need(not missing, "missing strong versioned imports: " + str(sorted(missing)))
     need("_ZTVN3bmw8RunnableE" in defs, "Runnable dlsym target absent in OEM libs")
+    secs = subprocess.check_output([elf_tool(), "-SW", str(path)], text=True)
+    need(".debug_" not in secs, "unstripped .debug_* sections present in " + path.name)
     print(
         f"{len(uses)} strong imports resolved ({sum('3bmw' in x for x in uses)} BMW), "
         f"Runnable vtable present; NEEDED: {', '.join(needed)}"
@@ -165,11 +181,13 @@ def build_so(work: Path) -> None:
             "-Wl,-z,defs",
             "-Wl,--allow-shlib-undefined",
             "-Wl,--as-needed",
+            "-Wl,--strip-debug",
             str(obj), *link, "-lc",
             "-o", str(work / SO),
         ],
         check=True,
     )
+    subprocess.run([strip_tool(), "--strip-debug", str(work / SO)], check=True)
 
 
 def resources(work: Path) -> dict:
