@@ -10,13 +10,16 @@ if [ -z "$READELF" ] && [ -x "$HOME/Library/Android/sdk/ndk/28.2.13676358/toolch
   READELF="$HOME/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-readelf"
 fi
 
-echo "[0/5] Running host unit tests (test_hud_render, test_hud_bridge, test_hud_app_host, test_obd_probe)..."
+echo "[0/5] Running host unit tests (test_hud_render, test_hud_bridge, test_apnl6_shim, test_hud_app_host, test_obd_probe)..."
 cc -Wall -Wextra -Werror -O2 -I"$ROOT/include" "$ROOT/tests/test_hud_render.c" "$ROOT/src/hud_render.c" -lm -o "${TMPDIR:-/tmp}/test_hud_render_host"
 "${TMPDIR:-/tmp}/test_hud_render_host"
 rm -f "${TMPDIR:-/tmp}/test_hud_render_host"
 cc -Wall -Wextra -Werror -Wno-unused-function -O2 -I"$ROOT/include" "$ROOT/tests/test_hud_bridge.c" "$ROOT/src/hud_render.c" -lm -o "${TMPDIR:-/tmp}/test_hud_bridge_host"
 "${TMPDIR:-/tmp}/test_hud_bridge_host"
 rm -f "${TMPDIR:-/tmp}/test_hud_bridge_host"
+cc -Wall -Wextra -Werror -Wno-unused-function -O2 -I"$ROOT/include" "$ROOT/tests/test_apnl6_shim.c" -lpthread -o "${TMPDIR:-/tmp}/test_apnl6_shim_host"
+"${TMPDIR:-/tmp}/test_apnl6_shim_host"
+rm -f "${TMPDIR:-/tmp}/test_apnl6_shim_host"
 cc -Wall -Wextra -Werror -O2 -I"$ROOT/include" "$ROOT/tests/test_obd_probe.c" "$ROOT/src/obd_proto.c" -lm -lpthread -o "${TMPDIR:-/tmp}/test_obd_probe_host"
 "${TMPDIR:-/tmp}/test_obd_probe_host"
 rm -f "${TMPDIR:-/tmp}/test_obd_probe_host"

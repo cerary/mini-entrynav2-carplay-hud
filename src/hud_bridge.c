@@ -28,14 +28,13 @@
 #include "iap2_rgd.h"
 #include "vmost_api.h"
 
-#define HUD_BRIDGE_VERSION             "0.15.5"
+#define HUD_BRIDGE_VERSION             "0.15.8"
 #define HUD_LOG_RING_CAP               (64 * 1024)
 #define HUD_LOG_MAX_CLIENTS            4
-#define HUD_OEM_ACK_COALESCE_MS         60ULL   /* coalesce burst acks after OEM clear */
-#define HUD_OEM_CHILD_TOUCH_COALESCE_MS 350ULL  /* wait for apnl6 draw->TopFrame vis=1 after 0x0210/0x0220/0x020E */
+#define HUD_OEM_ACK_COALESCE_MS        250ULL  /* coalesce burst acks / back-to-back alerts after OEM clear */
+#define HUD_OEM_QUIET_RESTORE_MS       2500ULL /* freeze CarPlay on OEM pre-clear/child-touch until alert opens or quiet expires */
 #define HUD_OEM_EXT_CREATE_COALESCE_MS 150ULL  /* brief settle after EXTERNAL CREATE ack */
 #define HUD_OEM_ACK_TIMEOUT_MS         1500ULL /* fallback restore if HW ack is ever lost */
-#define HUD_OEM_CHILD_WRITE_WINDOW_MS  2000ULL /* recent apnl6 0x0210/0x0220 write window */
 #define HUD_INFLIGHT_STALE_MS          4000ULL /* auto-expire stale self in-flight counters */
 #define HUD_FLUSH_INFLIGHT_STALE_MS     250ULL /* MHP 0x0300 flush ACK arrives in ~5-20ms on MOST */
 #define HUD_SHIM_SELF_FLUSH_GUARD_MS     80ULL /* guard window after our own flush before accepting shim 0x0300 */
@@ -125,10 +124,9 @@ typedef struct {
     uint8_t  lane_was_visible;
     int      need_full_restore;
     int      oem_wait_ack;
-    uint8_t  oem_wait_long_coalesce;
+    uint8_t  oem_preempt_quiet;
     uint8_t  oem_wait_sw_zero_off;
     uint8_t  frame_hidden_for_oem;
-    uint16_t oem_last_icon_id;
     uint16_t oem_wait_func;
     uint16_t oem_wait_inst;
     uint64_t oem_wait_deadline_ms;
@@ -143,9 +141,7 @@ typedef struct {
     uint64_t inflight_text_ts[H_MAX];
     uint64_t inflight_rm_ts[H_MAX];
     uint64_t inflight_sw_ts[H_MAX];
-    uint64_t oem_child_write_ms[H_MAX];
     uint8_t  carplay_dirty[H_MAX];
-    uint8_t  oem_hid_by_yield[H_MAX];
     uint32_t last_hash;
     uint32_t last_icon_hash;
     uint32_t last_lane_hash;
@@ -208,11 +204,11 @@ static uint64_t now_ms(void) {
 }
 #endif
 
-static void hud_wait_oem_ack_ex(uint64_t tnow, uint16_t func_id, uint16_t inst_id, uint8_t long_coalesce) {
+static void hud_wait_oem_ack_ex(uint64_t tnow, uint16_t func_id, uint16_t inst_id) {
     if (!g_hud.open || inst_id == 0) return;
     g_hud.need_full_restore = 1;
+    g_hud.oem_preempt_quiet = 0;
     g_hud.oem_wait_ack = 1;
-    g_hud.oem_wait_long_coalesce = long_coalesce ? 1u : 0u;
     g_hud.oem_wait_sw_zero_off = 0u;
     g_hud.oem_wait_func = func_id;
     g_hud.oem_wait_inst = inst_id;
@@ -233,14 +229,6 @@ static int hud_is_packetized_noack_func(uint16_t func_id) {
            func_id == HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS;
 }
 
-static uint64_t hud_ack_coalesce_delay(uint16_t func_id, uint8_t long_coalesce) {
-    if (long_coalesce || func_id == HUD_FUNC_TEXTAREA_SET_TEXT ||
-        func_id == HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS) {
-        return HUD_OEM_CHILD_TOUCH_COALESCE_MS;
-    }
-    return HUD_OEM_ACK_COALESCE_MS;
-}
-
 static void hud_schedule_coalesced_restore(uint64_t tnow, uint64_t delay_ms) {
     if (!g_hud.open) return;
     g_hud.need_full_restore = 1;
@@ -248,6 +236,24 @@ static void hud_schedule_coalesced_restore(uint64_t tnow, uint64_t delay_ms) {
     if (g_hud.restore_at_ms == 0 || target > g_hud.restore_at_ms) {
         g_hud.restore_at_ms = target;
     }
+}
+
+static int hud_oem_preempt_quiet_active(uint64_t tnow) {
+    return g_cfg.oem_yield && g_hud.open && g_hud.oem_preempt_quiet &&
+           g_hud.restore_at_ms != 0 && tnow < g_hud.restore_at_ms;
+}
+
+/* Freeze CarPlay immediately when apnl6 starts clearing/writing shared widgets ahead of an OEM alert.
+ * Do not transmit anything on MOST; if an alert vis=1 arrives next, yield seamlessly; otherwise
+ * restore CarPlay after HUD_OEM_QUIET_RESTORE_MS of silence (e.g. boot-time apnl6 cleanup). */
+static void hud_oem_defer_preempt(uint64_t tnow) {
+    if (!g_cfg.oem_yield || !g_hud.open) return;
+    g_hud.need_full_restore = 1;
+    g_hud.oem_preempt_quiet = 1;
+    g_hud.oem_wait_ack = 0;
+    g_hud.oem_wait_sw_zero_off = 0;
+    g_hud.oem_wait_deadline_ms = 0;
+    hud_schedule_coalesced_restore(tnow, HUD_OEM_QUIET_RESTORE_MS);
 }
 
 static void log_ring_append(const char *data, size_t len) {
@@ -467,8 +473,6 @@ static void hud_mark_carplay_dirty(uint16_t inst_id) {
     int slot = our_inst_slot(inst_id);
     if (slot > 0 && slot < H_MAX) {
         g_hud.carplay_dirty[slot] = 1;
-        g_hud.oem_child_write_ms[slot] = 0;
-        g_hud.oem_hid_by_yield[slot] = 0;
     }
 }
 
@@ -514,7 +518,7 @@ static void hud_note_our_tx(uint16_t func_id, uint16_t inst_id) {
 }
 
 static void hud_complete_oem_wait_ack(uint64_t tnow, uint16_t rx_func, uint32_t op_type, uint16_t rx_inst, const char *src) {
-    uint64_t delay_ms = hud_ack_coalesce_delay(g_hud.oem_wait_func, g_hud.oem_wait_long_coalesce);
+    uint64_t delay_ms = HUD_OEM_ACK_COALESCE_MS;
     bridge_log("[HUD_OEM_ACK] %s rx func=0x%04x op=0x%02x inst=0x%04x -> restore in %llums",
                src, (unsigned)rx_func, (unsigned)op_type, (unsigned)rx_inst,
                (unsigned long long)delay_ms);
@@ -522,7 +526,6 @@ static void hud_complete_oem_wait_ack(uint64_t tnow, uint16_t rx_func, uint32_t 
               src, (unsigned)rx_func, (unsigned)op_type, (unsigned)rx_inst,
               (unsigned long long)delay_ms);
     g_hud.oem_wait_ack = 0;
-    g_hud.oem_wait_long_coalesce = 0;
     g_hud.oem_wait_sw_zero_off = 0;
     g_hud.oem_wait_deadline_ms = 0;
     hud_schedule_coalesced_restore(tnow, delay_ms);
@@ -636,7 +639,8 @@ static void on_most_msg(const VMost_Msg_t *msg, void *user_data) {
                 msg->data && msg->data_len >= 2 && !is_our_inst(get_be16(msg->data))) {
                 is_foreign_inst_err = 1;
             }
-            if (!g_hud_opening && g_hud.open && !hud_oem_is_active() && !is_foreign_inst_err) {
+            if (!g_hud_opening && g_hud.open && !hud_oem_is_active() &&
+                !hud_oem_preempt_quiet_active(now_ms()) && !is_foreign_inst_err) {
                 g_hud_err_streak++;
                 int is_fatal_func = (msg->func_id == HUD_FUNC_CREATE_INSTANCE ||
                                      msg->func_id == HUD_FUNC_FRAME_ADD_ITEM ||
@@ -1052,30 +1056,10 @@ static void hud_session_close(int vmost_fd) {
     uint16_t dev = g_hud.dev ? g_hud.dev : 0x0101;
 
     if (g_hud.open) {
-        if (hud_oem_is_active() || (g_hud.oem_wait_ack && g_hud.oem_wait_long_coalesce)) {
-            /* OEM nav owns (or is mid-draw preparing) the shared HUD: never hide/release TopFrame or OEM widgets.
-             * Only hide any child widgets still holding stale CarPlay content. */
-            const struct { int slot; uint16_t id; } dirty_checks[] = {
-                { H_DIST,   g_hud.dist_id   },
-                { H_UNIT,   g_hud.unit_id   },
-                { H_STREET, g_hud.street_id },
-                { H_ICON1,  g_hud.icon1_id  },
-                { H_ICON2,  g_hud.icon2_id  },
-                { H_LANE1,  g_hud.lane1_id  },
-                { H_LANE2,  g_hud.lane2_id  }
-            };
-            int any = 0;
-            for (size_t i = 0; i < sizeof(dirty_checks) / sizeof(dirty_checks[0]); i++) {
-                if (dirty_checks[i].id && g_hud.carplay_dirty[dirty_checks[i].slot]) {
-                    send_hud_set_vis(dev, dirty_checks[i].id, 0);
-                    any = 1;
-                }
-            }
-            if (any) {
-                send_hud_flush(dev);
-                if (vmost_fd >= 0) pump_until(vmost_fd, 60, NULL);
-            }
-            bridge_log("HUD session close deferred release (OEM HUD active; hid_dirty=%d)", any);
+        if (hud_oem_is_active() || hud_oem_preempt_quiet_active(now_ms())) {
+            /* OEM nav owns (or is preparing) the shared HUD: emit ZERO MOST traffic on close
+             * so we never touch TopFrame or compete with an active/incoming OEM warning. */
+            bridge_log("HUD session close deferred release (OEM HUD active/quiet; zero bus tx)");
         } else {
             if (g_hud.frame_id) send_hud_set_vis(dev, g_hud.frame_id, 0);
             const uint16_t rel_ids[] = {
@@ -1405,134 +1389,22 @@ static void close_log_sockets(void) {
     }
 }
 
-static int hud_oem_child_recently_wrote(uint16_t inst_id, uint64_t tnow) {
-    if (!g_hud.open || inst_id == 0) return 0;
-    int slot = our_inst_slot(inst_id);
-    if (slot <= 0 || slot >= H_MAX) return 0;
-    uint64_t ts = g_hud.oem_child_write_ms[slot];
-    return (ts != 0 && tnow >= ts && (tnow - ts) <= HUD_OEM_CHILD_WRITE_WINDOW_MS) ? 1 : 0;
-}
-
 static void hud_oem_clear_yield_tracking(void) {
-    memset(g_hud.oem_child_write_ms, 0, sizeof(g_hud.oem_child_write_ms));
-    memset(g_hud.oem_hid_by_yield, 0, sizeof(g_hud.oem_hid_by_yield));
-    g_hud.oem_last_icon_id = 0;
     g_hud.frame_hidden_for_oem = 0;
 }
 
-static void hud_yield_hide_child(int slot, uint16_t inst_id, unsigned bit, unsigned *mask) {
-    if (!inst_id || slot <= 0 || slot >= H_MAX) return;
-    send_hud_set_vis(g_hud.dev, inst_id, 0);
-    g_hud.carplay_dirty[slot] = 0;
-    g_hud.oem_hid_by_yield[slot] = 1;
-    *mask |= bit;
-}
-
-static void hud_hide_stale_children_on_shared_yield(int vmost_fd, uint64_t tnow, int only_dirty) {
+static void hud_oem_apply_yield_frame(int vmost_fd, uint16_t oem_frame_inst) {
     if (!g_hud.open || g_hud.frame_id == 0) return;
-    unsigned mask = 0;
-    unsigned unhide_mask = 0;
-    uint16_t kept_icon = 0;
-
-    if (only_dirty) {
-        /* TopFrame was already active for OEM (e.g. repeated 0x0204 vis=1 during a >2s alert):
-         * only hide widgets still flagged carplay_dirty; never re-hide OEM's own aged widgets. */
-        if (g_hud.dist_id   && g_hud.carplay_dirty[H_DIST])   hud_yield_hide_child(H_DIST,   g_hud.dist_id,   0x01u, &mask);
-        if (g_hud.unit_id   && g_hud.carplay_dirty[H_UNIT])   hud_yield_hide_child(H_UNIT,   g_hud.unit_id,   0x02u, &mask);
-        if (g_hud.street_id && g_hud.carplay_dirty[H_STREET]) hud_yield_hide_child(H_STREET, g_hud.street_id, 0x04u, &mask);
-        if (g_hud.icon1_id  && g_hud.carplay_dirty[H_ICON1])  hud_yield_hide_child(H_ICON1,  g_hud.icon1_id,  0x08u, &mask);
-        if (g_hud.icon2_id  && g_hud.carplay_dirty[H_ICON2])  hud_yield_hide_child(H_ICON2,  g_hud.icon2_id,  0x10u, &mask);
-        if (g_hud.lane1_id  && g_hud.carplay_dirty[H_LANE1])  hud_yield_hide_child(H_LANE1,  g_hud.lane1_id,  0x20u, &mask);
-        if (g_hud.lane2_id  && g_hud.carplay_dirty[H_LANE2])  hud_yield_hide_child(H_LANE2,  g_hud.lane2_id,  0x40u, &mask);
-    } else {
-        if (g_hud.dist_id) {
-            if (!hud_oem_child_recently_wrote(g_hud.dist_id, tnow) || g_hud.carplay_dirty[H_DIST]) {
-                hud_yield_hide_child(H_DIST, g_hud.dist_id, 0x01u, &mask);
-            } else if (!g_cfg.show_distance) {
-                send_hud_set_vis(g_hud.dev, g_hud.dist_id, 1);
-                g_hud.oem_hid_by_yield[H_DIST] = 0;
-                unhide_mask |= 0x01u;
-            }
-        }
-        if (g_hud.unit_id) {
-            if (!hud_oem_child_recently_wrote(g_hud.unit_id, tnow) || g_hud.carplay_dirty[H_UNIT]) {
-                hud_yield_hide_child(H_UNIT, g_hud.unit_id, 0x02u, &mask);
-            } else if (!g_cfg.show_distance) {
-                send_hud_set_vis(g_hud.dev, g_hud.unit_id, 1);
-                g_hud.oem_hid_by_yield[H_UNIT] = 0;
-                unhide_mask |= 0x02u;
-            }
-        }
-        if (g_hud.street_id) {
-            if (!hud_oem_child_recently_wrote(g_hud.street_id, tnow) || g_hud.carplay_dirty[H_STREET]) {
-                hud_yield_hide_child(H_STREET, g_hud.street_id, 0x04u, &mask);
-            } else if (!g_cfg.show_street) {
-                send_hud_set_vis(g_hud.dev, g_hud.street_id, 1);
-                g_hud.oem_hid_by_yield[H_STREET] = 0;
-                unhide_mask |= 0x04u;
-            }
-        }
-        int i1_oem = hud_oem_child_recently_wrote(g_hud.icon1_id, tnow) && !g_hud.carplay_dirty[H_ICON1];
-        int i2_oem = hud_oem_child_recently_wrote(g_hud.icon2_id, tnow) && !g_hud.carplay_dirty[H_ICON2];
-        if (i1_oem && !i2_oem) {
-            kept_icon = g_hud.icon1_id;
-            hud_yield_hide_child(H_ICON2, g_hud.icon2_id, 0x10u, &mask);
-        } else if (i2_oem && !i1_oem) {
-            kept_icon = g_hud.icon2_id;
-            hud_yield_hide_child(H_ICON1, g_hud.icon1_id, 0x08u, &mask);
-        } else if (i1_oem && i2_oem) {
-            /* Both icon buffers touched within window: keep only the most recent OEM icon. */
-            if (g_hud.oem_last_icon_id == g_hud.icon2_id && g_hud.icon2_id) {
-                kept_icon = g_hud.icon2_id;
-                hud_yield_hide_child(H_ICON1, g_hud.icon1_id, 0x08u, &mask);
-            } else if (g_hud.icon1_id) {
-                kept_icon = g_hud.icon1_id;
-                hud_yield_hide_child(H_ICON2, g_hud.icon2_id, 0x10u, &mask);
-            }
-        } else {
-            /* Cached same-icon Type-A warning or high-priority queue race (TopFrame vis=1 before 0x0220):
-             * hide every icon buffer currently holding CarPlay polygons so CarPlay arrow never overlaps. */
-            if (g_hud.icon1_id && g_hud.carplay_dirty[H_ICON1]) {
-                hud_yield_hide_child(H_ICON1, g_hud.icon1_id, 0x08u, &mask);
-            }
-            if (g_hud.icon2_id && g_hud.carplay_dirty[H_ICON2]) {
-                hud_yield_hide_child(H_ICON2, g_hud.icon2_id, 0x10u, &mask);
-            }
-        }
-        /* If OEM drew into an icon buffer CarPlay had left hidden (back-buffer or pre-first-frame),
-         * ensure it is visible. */
-        if (kept_icon != 0 && (kept_icon != g_hud.icon_front || !g_hud.icon_was_visible)) {
-            send_hud_set_vis(g_hud.dev, kept_icon, 1);
-            g_hud.icon_front = kept_icon;
-            g_hud.icon_was_visible = 1;
-            unhide_mask |= (kept_icon == g_hud.icon1_id) ? 0x08u : 0x10u;
-        }
-        if (g_hud.lane1_id && (!hud_oem_child_recently_wrote(g_hud.lane1_id, tnow) || g_hud.carplay_dirty[H_LANE1])) {
-            hud_yield_hide_child(H_LANE1, g_hud.lane1_id, 0x20u, &mask);
-        }
-        if (g_hud.lane2_id && (!hud_oem_child_recently_wrote(g_hud.lane2_id, tnow) || g_hud.carplay_dirty[H_LANE2])) {
-            hud_yield_hide_child(H_LANE2, g_hud.lane2_id, 0x40u, &mask);
-        }
-    }
-
-    if (mask != 0 || unhide_mask != 0) {
-        send_hud_flush(g_hud.dev);
-        pump_until(vmost_fd, 20, NULL);
-        bridge_log("[HUD_OEM_YIELD] shared frame 0x%04x: hid=0x%02x unhid=0x%02x kept_icon=0x%04x",
-                   (unsigned)g_hud.frame_id, mask, unhide_mask, (unsigned)kept_icon);
-        event_log("[HUD_OEM_YIELD] shared frame 0x%04x: hid=0x%02x unhid=0x%02x kept_icon=0x%04x",
-                  (unsigned)g_hud.frame_id, mask, unhide_mask, (unsigned)kept_icon);
-    }
-}
-
-static void hud_oem_apply_yield_frame(int vmost_fd, uint16_t oem_frame_inst, int already_active_this_frame) {
-    if (!g_hud.open || g_hud.frame_id == 0) return;
-    /* Update restore/ack state BEFORE flushing/pumping so nothing can clobber subsequent events. */
+    /* Update restore/ack state BEFORE any optional flush so nothing can clobber subsequent events. */
     g_hud.need_full_restore = 1;
+    g_hud.oem_preempt_quiet = 0;
     g_hud.oem_wait_ack = 0;
-    g_hud.oem_wait_long_coalesce = 0;
+    g_hud.oem_wait_sw_zero_off = 0;
     g_hud.oem_wait_deadline_ms = 0;
     g_hud.restore_at_ms = 0;
+    /* For a distinct OEM TopFrame (e.g. TopFrame2 / TopFrame3), hide our TopFrame once.
+     * For the shared TopFrame (0x0001), stay completely hands-off (zero MOST writes / flushes)
+     * so we never race apnl6's MHP packetizer or hide any OEM alert widget. */
     if (oem_frame_inst != g_hud.frame_id) {
         if (!g_hud.frame_hidden_for_oem) {
             g_hud.frame_hidden_for_oem = 1;
@@ -1540,8 +1412,6 @@ static void hud_oem_apply_yield_frame(int vmost_fd, uint16_t oem_frame_inst, int
             send_hud_flush(g_hud.dev);
             pump_until(vmost_fd, 20, NULL);
         }
-    } else {
-        hud_hide_stale_children_on_shared_yield(vmost_fd, now_ms(), already_active_this_frame);
     }
 }
 
@@ -1552,13 +1422,14 @@ static void hud_oem_handle_event(int vmost_fd, const HudOemEvent *ev) {
 
     int was_active = hud_oem_is_active();
     if (ev->kind == HUD_OEM_EV_RESET) {
-        int was_wait_ack = g_hud.oem_wait_ack;
+        int was_deferred = g_hud.oem_wait_ack || g_hud.oem_preempt_quiet;
         g_oem.active_count = 0;
         hud_oem_clear_yield_tracking();
+        g_hud.oem_preempt_quiet = 0;
         g_hud.oem_wait_ack = 0;
-        g_hud.oem_wait_long_coalesce = 0;
+        g_hud.oem_wait_sw_zero_off = 0;
         g_hud.oem_wait_deadline_ms = 0;
-        if (g_hud.open && (was_active || was_wait_ack)) {
+        if (g_hud.open && (was_active || was_deferred)) {
             g_hud.need_full_restore = 1;
             g_hud.restore_at_ms = 0;
         }
@@ -1566,16 +1437,15 @@ static void hud_oem_handle_event(int vmost_fd, const HudOemEvent *ev) {
         event_log("[HUD_OEM_RESET] apnl6 restarted -> cleared OEM hold (was_active=%d)", was_active);
     } else if (ev->kind == HUD_OEM_EV_SET_VIS) {
         if (ev->val != 0) {
-            int already_active_this_frame = (hud_oem_find_active(ev->obj_inst) >= 0);
             hud_oem_add_active(ev->obj_inst);
             if (hud_oem_is_active()) {
                 if (!was_active) {
-                    bridge_log("[HUD_OEM_YIELD] apnl6 0x0204 inst=0x%04x op=0x%02x vis=%u -> yielding HUD",
+                    bridge_log("[HUD_OEM_YIELD] apnl6 0x0204 inst=0x%04x op=0x%02x vis=%u -> yielding HUD (hands-off)",
                                (unsigned)ev->obj_inst, (unsigned)ev->op_type, (unsigned)ev->val);
-                    event_log("[HUD_OEM_YIELD] apnl6 0x0204 inst=0x%04x op=0x%02x vis=%u -> yielding HUD",
+                    event_log("[HUD_OEM_YIELD] apnl6 0x0204 inst=0x%04x op=0x%02x vis=%u -> yielding HUD (hands-off)",
                               (unsigned)ev->obj_inst, (unsigned)ev->op_type, (unsigned)ev->val);
                 }
-                hud_oem_apply_yield_frame(vmost_fd, ev->obj_inst, already_active_this_frame);
+                hud_oem_apply_yield_frame(vmost_fd, ev->obj_inst);
             }
         } else {
             hud_oem_remove_active(ev->obj_inst);
@@ -1586,14 +1456,18 @@ static void hud_oem_handle_event(int vmost_fd, const HudOemEvent *ev) {
                           (unsigned)ev->obj_inst);
                 hud_oem_clear_yield_tracking();
                 if (g_hud.open) {
-                    hud_wait_oem_ack_ex(now_ms(), HUD_FUNC_SET_VISIBILITY, ev->obj_inst, 0);
+                    hud_wait_oem_ack_ex(now_ms(), HUD_FUNC_SET_VISIBILITY, ev->obj_inst);
                 }
             } else if (!was_active && g_hud.open && g_hud.frame_id != 0 && ev->obj_inst == g_hud.frame_id) {
-                bridge_log("[HUD_OEM_SHARED_HIDE] apnl6 0x0204 inst=0x%04x vis=0 -> waiting HW ack",
-                           (unsigned)ev->obj_inst);
-                event_log("[HUD_OEM_SHARED_HIDE] apnl6 0x0204 inst=0x%04x vis=0 -> waiting HW ack",
-                          (unsigned)ev->obj_inst);
-                hud_wait_oem_ack_ex(now_ms(), HUD_FUNC_SET_VISIBILITY, ev->obj_inst, 0);
+                /* apnl6 cleared/hid shared TopFrame before showing a warning or during boot cleanup:
+                 * freeze CarPlay immediately without rushing a restore that would fight the warning. */
+                if (g_cfg.oem_yield) {
+                    bridge_log("[HUD_OEM_SHARED_HIDE] apnl6 0x0204 inst=0x%04x vis=0 -> quiet hold %llums",
+                               (unsigned)ev->obj_inst, (unsigned long long)HUD_OEM_QUIET_RESTORE_MS);
+                    event_log("[HUD_OEM_SHARED_HIDE] apnl6 0x0204 inst=0x%04x vis=0 -> quiet hold %llums",
+                              (unsigned)ev->obj_inst, (unsigned long long)HUD_OEM_QUIET_RESTORE_MS);
+                    hud_oem_defer_preempt(now_ms());
+                }
             }
         }
     } else if (ev->kind == HUD_OEM_EV_RELEASE) {
@@ -1605,11 +1479,10 @@ static void hud_oem_handle_event(int vmost_fd, const HudOemEvent *ev) {
                       (unsigned)ev->obj_inst);
             hud_oem_clear_yield_tracking();
             if (g_hud.open) {
-                hud_wait_oem_ack_ex(now_ms(), HUD_FUNC_RELEASE_INSTANCE, ev->obj_inst, 0);
+                hud_wait_oem_ack_ex(now_ms(), HUD_FUNC_RELEASE_INSTANCE, ev->obj_inst);
             }
         }
     } else if (ev->kind == HUD_OEM_EV_SWITCH_VIS) {
-        int already_active_this_frame = (ev->extra_inst != 0 && hud_oem_find_active(ev->extra_inst) >= 0);
         if (ev->obj_inst != 0) {
             hud_oem_remove_active(ev->obj_inst);
         }
@@ -1618,12 +1491,12 @@ static void hud_oem_handle_event(int vmost_fd, const HudOemEvent *ev) {
         }
         if (hud_oem_is_active() && ev->extra_inst != 0) {
             if (!was_active) {
-                bridge_log("[HUD_OEM_YIELD] apnl6 0x020e off=0x%04x on=0x%04x -> yielding HUD",
+                bridge_log("[HUD_OEM_YIELD] apnl6 0x020e off=0x%04x on=0x%04x -> yielding HUD (hands-off)",
                            (unsigned)ev->obj_inst, (unsigned)ev->extra_inst);
-                event_log("[HUD_OEM_YIELD] apnl6 0x020e off=0x%04x on=0x%04x -> yielding HUD",
+                event_log("[HUD_OEM_YIELD] apnl6 0x020e off=0x%04x on=0x%04x -> yielding HUD (hands-off)",
                           (unsigned)ev->obj_inst, (unsigned)ev->extra_inst);
             }
-            hud_oem_apply_yield_frame(vmost_fd, ev->extra_inst, already_active_this_frame);
+            hud_oem_apply_yield_frame(vmost_fd, ev->extra_inst);
         } else if (was_active && !hud_oem_is_active()) {
             bridge_log("[HUD_OEM_CLEAR] apnl6 0x020e off=0x%04x on=0x%04x -> OEM clear; waiting HW ack",
                        (unsigned)ev->obj_inst, (unsigned)ev->extra_inst);
@@ -1631,155 +1504,77 @@ static void hud_oem_handle_event(int vmost_fd, const HudOemEvent *ev) {
                       (unsigned)ev->obj_inst, (unsigned)ev->extra_inst);
             hud_oem_clear_yield_tracking();
             if (g_hud.open) {
-                hud_wait_oem_ack_ex(now_ms(), HUD_FUNC_SWITCH_VISIBILITY, ev->obj_inst, 0);
+                hud_wait_oem_ack_ex(now_ms(), HUD_FUNC_SWITCH_VISIBILITY, ev->obj_inst);
+                g_hud.oem_wait_sw_zero_off = (ev->obj_inst == 0) ? 1u : 0u;
             }
         } else if (!was_active && !hud_oem_is_active() && g_hud.open && g_hud.frame_id != 0 &&
                    ev->obj_inst == g_hud.frame_id) {
-            bridge_log("[HUD_OEM_SHARED_HIDE] apnl6 0x020e off=0x%04x on=0x%04x -> waiting HW ack",
-                       (unsigned)ev->obj_inst, (unsigned)ev->extra_inst);
-            event_log("[HUD_OEM_SHARED_HIDE] apnl6 0x020e off=0x%04x on=0x%04x -> waiting HW ack",
-                      (unsigned)ev->obj_inst, (unsigned)ev->extra_inst);
-            hud_wait_oem_ack_ex(now_ms(), HUD_FUNC_SWITCH_VISIBILITY, ev->obj_inst, 0);
+            if (g_cfg.oem_yield) {
+                bridge_log("[HUD_OEM_SHARED_HIDE] apnl6 0x020e off=0x%04x on=0x%04x -> quiet hold %llums",
+                           (unsigned)ev->obj_inst, (unsigned)ev->extra_inst,
+                           (unsigned long long)HUD_OEM_QUIET_RESTORE_MS);
+                event_log("[HUD_OEM_SHARED_HIDE] apnl6 0x020e off=0x%04x on=0x%04x -> quiet hold %llums",
+                          (unsigned)ev->obj_inst, (unsigned)ev->extra_inst,
+                          (unsigned long long)HUD_OEM_QUIET_RESTORE_MS);
+                hud_oem_defer_preempt(now_ms());
+            }
         }
     } else if (ev->kind == HUD_OEM_EV_CHILD_TOUCH) {
         uint64_t tnow = now_ms();
-        if (g_hud.open && ev->func_id == HUD_FUNC_TEXTAREA_SET_TEXT) {
-            int slot = our_inst_slot(ev->obj_inst);
-            if (slot > 0 && slot < H_MAX) {
-                g_hud.oem_child_write_ms[slot] = tnow;
-                g_hud.carplay_dirty[slot] = 0;
-                if (hud_oem_is_active() && g_hud.oem_hid_by_yield[slot]) {
-                    /* High-priority queue race self-heal: TopFrame vis=1 beat 0x0210,
-                     * so we hid this TextArea on yield; re-show it now that OEM wrote it. */
-                    send_hud_set_vis(g_hud.dev, ev->obj_inst, 1);
-                    send_hud_flush(g_hud.dev);
-                    g_hud.oem_hid_by_yield[slot] = 0;
-                    bridge_log("[HUD_OEM_UNHIDE] apnl6 late 0x0210 inst=0x%04x -> restored OEM visibility",
-                               (unsigned)ev->obj_inst);
-                    event_log("[HUD_OEM_UNHIDE] apnl6 late 0x0210 inst=0x%04x -> restored OEM visibility",
-                              (unsigned)ev->obj_inst);
-                }
-            }
-            if (!was_active && !hud_oem_is_active() && slot > 0 && ev->obj_inst != g_hud.frame_id) {
-                bridge_log("[HUD_OEM_CHILD_TOUCH] apnl6 func=0x%04x inst=0x%04x -> waiting HW ack",
-                           (unsigned)ev->func_id, (unsigned)ev->obj_inst);
-                event_log("[HUD_OEM_CHILD_TOUCH] apnl6 func=0x%04x inst=0x%04x -> waiting HW ack",
-                          (unsigned)ev->func_id, (unsigned)ev->obj_inst);
-                hud_wait_oem_ack_ex(tnow, ev->func_id, ev->obj_inst, 1);
-            }
-        } else if (g_hud.open && ev->func_id == HUD_FUNC_IMAGE_REMOVE_ALL_ITEMS) {
-            int slot = our_inst_slot(ev->obj_inst);
-            if (slot > 0 && slot < H_MAX) {
-                g_hud.oem_child_write_ms[slot] = tnow;
-                g_hud.carplay_dirty[slot] = 0;
-                if (ev->obj_inst == g_hud.icon1_id || ev->obj_inst == g_hud.icon2_id) {
-                    g_hud.oem_last_icon_id = ev->obj_inst;
-                }
-            }
-            if (!was_active && !hud_oem_is_active() && slot > 0 && ev->obj_inst != g_hud.frame_id) {
-                bridge_log("[HUD_OEM_CHILD_TOUCH] apnl6 func=0x%04x inst=0x%04x -> waiting HW ack",
-                           (unsigned)ev->func_id, (unsigned)ev->obj_inst);
-                event_log("[HUD_OEM_CHILD_TOUCH] apnl6 func=0x%04x inst=0x%04x -> waiting HW ack",
-                          (unsigned)ev->func_id, (unsigned)ev->obj_inst);
-                hud_wait_oem_ack_ex(tnow, ev->func_id, ev->obj_inst, 1);
-            }
-        } else if (g_hud.open && (ev->func_id == HUD_FUNC_IMAGE_ADD_BITMAP ||
-                                  ev->func_id == HUD_FUNC_IMAGE_ADD_POLYGON ||
-                                  ev->func_id == HUD_FUNC_IMAGE_ADD_CIRCLE ||
-                                  ev->func_id == HUD_FUNC_IMAGE_ADD_CIRCLE_DIA)) {
-            int slot = our_inst_slot(ev->obj_inst);
-            if (slot > 0 && slot < H_MAX) {
-                g_hud.oem_child_write_ms[slot] = tnow;
-                g_hud.carplay_dirty[slot] = 0;
-                if (ev->obj_inst == g_hud.icon1_id || ev->obj_inst == g_hud.icon2_id) {
-                    g_hud.oem_last_icon_id = ev->obj_inst;
-                }
-                if (hud_oem_is_active() && g_hud.oem_hid_by_yield[slot]) {
-                    /* High-priority queue race self-heal: TopFrame vis=1 beat OEM polygon draw,
-                     * so we hid this Image on yield; re-show it once OEM draws into it. */
-                    send_hud_set_vis(g_hud.dev, ev->obj_inst, 1);
-                    send_hud_flush(g_hud.dev);
-                    g_hud.oem_hid_by_yield[slot] = 0;
-                    if (ev->obj_inst == g_hud.icon1_id || ev->obj_inst == g_hud.icon2_id) {
-                        g_hud.icon_front = ev->obj_inst;
-                        g_hud.icon_was_visible = 1;
-                    }
-                    bridge_log("[HUD_OEM_UNHIDE] apnl6 late 0x%04x inst=0x%04x -> restored OEM visibility",
-                               (unsigned)ev->func_id, (unsigned)ev->obj_inst);
-                    event_log("[HUD_OEM_UNHIDE] apnl6 late 0x%04x inst=0x%04x -> restored OEM visibility",
-                              (unsigned)ev->func_id, (unsigned)ev->obj_inst);
-                }
-                if (!was_active && !hud_oem_is_active() && ev->obj_inst != g_hud.frame_id) {
-                    /* Extend coalesce window while OEM polygon/circle draw burst is in flight
-                     * without clobbering any pending oem_wait_ack. */
-                    hud_schedule_coalesced_restore(tnow, HUD_OEM_CHILD_TOUCH_COALESCE_MS);
-                }
-            }
-        } else if (g_hud.open && ev->func_id == HUD_FUNC_SWITCH_VISIBILITY) {
+        if (g_hud.open && ev->func_id == HUD_FUNC_SWITCH_VISIBILITY) {
             uint16_t inst_off = ev->obj_inst;
             uint16_t inst_on  = ev->extra_inst;
             int off_slot = our_inst_slot(inst_off);
             int on_slot  = our_inst_slot(inst_on);
             if (on_slot > 0 && on_slot < H_MAX) {
-                g_hud.oem_child_write_ms[on_slot] = tnow;
                 g_hud.carplay_dirty[on_slot] = 0;
-                g_hud.oem_hid_by_yield[on_slot] = 0;
                 if (inst_on == g_hud.icon1_id || inst_on == g_hud.icon2_id) {
-                    g_hud.oem_last_icon_id = inst_on;
                     g_hud.icon_front = inst_on;
                     g_hud.icon_was_visible = 1;
                 }
             }
             if (off_slot > 0 && off_slot < H_MAX) {
-                g_hud.oem_child_write_ms[off_slot] = 0;
                 g_hud.carplay_dirty[off_slot] = 0;
-                g_hud.oem_hid_by_yield[off_slot] = 0;
                 if (inst_on == 0 && inst_off == g_hud.icon_front) {
                     g_hud.icon_was_visible = 0;
                 }
             }
-            if (hud_oem_is_active() && (inst_on == g_hud.icon1_id || inst_on == g_hud.icon2_id)) {
-                uint16_t sib = (inst_on == g_hud.icon1_id) ? g_hud.icon2_id : g_hud.icon1_id;
-                int sib_slot = our_inst_slot(sib);
-                if (sib != 0 && sib != inst_off && sib_slot > 0 && g_hud.carplay_dirty[sib_slot]) {
-                    send_hud_set_vis(g_hud.dev, sib, 0);
-                    send_hud_flush(g_hud.dev);
-                    g_hud.carplay_dirty[sib_slot] = 0;
-                    g_hud.oem_hid_by_yield[sib_slot] = 1;
-                }
-            }
             int touches_ours = ((off_slot > 0 && inst_off != g_hud.frame_id) ||
                                 (on_slot > 0 && inst_on != g_hud.frame_id));
-            if (!was_active && !hud_oem_is_active() && touches_ours) {
-                uint16_t ack_inst = inst_off ? inst_off : inst_on;
-                bridge_log("[HUD_OEM_CHILD_TOUCH] apnl6 func=0x020e off=0x%04x on=0x%04x -> waiting HW ack",
-                           (unsigned)inst_off, (unsigned)inst_on);
-                event_log("[HUD_OEM_CHILD_TOUCH] apnl6 func=0x020e off=0x%04x on=0x%04x -> waiting HW ack",
-                          (unsigned)inst_off, (unsigned)inst_on);
-                hud_wait_oem_ack_ex(tnow, HUD_FUNC_SWITCH_VISIBILITY, ack_inst, 1);
-                g_hud.oem_wait_sw_zero_off = (inst_off == 0) ? 1u : 0u;
+            if (!was_active && !hud_oem_is_active() && touches_ours && g_cfg.oem_yield) {
+                bridge_log("[HUD_OEM_CHILD_TOUCH] apnl6 func=0x020e off=0x%04x on=0x%04x -> quiet hold %llums",
+                           (unsigned)inst_off, (unsigned)inst_on,
+                           (unsigned long long)HUD_OEM_QUIET_RESTORE_MS);
+                event_log("[HUD_OEM_CHILD_TOUCH] apnl6 func=0x020e off=0x%04x on=0x%04x -> quiet hold %llums",
+                          (unsigned)inst_off, (unsigned)inst_on,
+                          (unsigned long long)HUD_OEM_QUIET_RESTORE_MS);
+                hud_oem_defer_preempt(tnow);
             }
-        } else if (g_hud.open && ev->func_id == HUD_FUNC_SET_VISIBILITY) {
+        } else if (g_hud.open) {
             int slot = our_inst_slot(ev->obj_inst);
             if (slot > 0 && slot < H_MAX) {
-                if (ev->val != 0) {
-                    g_hud.oem_child_write_ms[slot] = tnow;
-                    g_hud.carplay_dirty[slot] = 0;
-                    g_hud.oem_hid_by_yield[slot] = 0;
-                    if (ev->obj_inst == g_hud.icon1_id || ev->obj_inst == g_hud.icon2_id) {
-                        g_hud.oem_last_icon_id = ev->obj_inst;
+                g_hud.carplay_dirty[slot] = 0;
+                if (!was_active && !hud_oem_is_active() && ev->obj_inst != g_hud.frame_id && g_cfg.oem_yield) {
+                    int is_post_clear_hide = (ev->func_id == HUD_FUNC_SET_VISIBILITY && ev->val == 0 &&
+                                              (g_hud.oem_wait_ack ||
+                                               (!g_hud.oem_preempt_quiet && g_hud.need_full_restore &&
+                                                g_hud.restore_at_ms != 0)));
+                    if (is_post_clear_hide) {
+                        /* OEM post-clear child hide (e.g. 0x0204(icon,0) right after TopFrame vis=0):
+                         * keep fast ACK/250ms restore instead of demoting into a 2500ms quiet freeze. */
+                        if (!g_hud.oem_wait_ack) {
+                            hud_schedule_coalesced_restore(tnow, HUD_OEM_ACK_COALESCE_MS);
+                        }
+                    } else {
+                        bridge_log("[HUD_OEM_CHILD_TOUCH] apnl6 func=0x%04x inst=0x%04x -> quiet hold %llums",
+                                   (unsigned)ev->func_id, (unsigned)ev->obj_inst,
+                                   (unsigned long long)HUD_OEM_QUIET_RESTORE_MS);
+                        event_log("[HUD_OEM_CHILD_TOUCH] apnl6 func=0x%04x inst=0x%04x -> quiet hold %llums",
+                                  (unsigned)ev->func_id, (unsigned)ev->obj_inst,
+                                  (unsigned long long)HUD_OEM_QUIET_RESTORE_MS);
+                        hud_oem_defer_preempt(tnow);
                     }
-                } else {
-                    g_hud.oem_child_write_ms[slot] = 0;
-                    g_hud.carplay_dirty[slot] = 0;
                 }
-            }
-            if (!was_active && !hud_oem_is_active() && slot > 0 && ev->obj_inst != g_hud.frame_id) {
-                bridge_log("[HUD_OEM_CHILD_TOUCH] apnl6 func=0x%04x inst=0x%04x vis=%u -> waiting HW ack",
-                           (unsigned)ev->func_id, (unsigned)ev->obj_inst, (unsigned)ev->val);
-                event_log("[HUD_OEM_CHILD_TOUCH] apnl6 func=0x%04x inst=0x%04x vis=%u -> waiting HW ack",
-                          (unsigned)ev->func_id, (unsigned)ev->obj_inst, (unsigned)ev->val);
-                hud_wait_oem_ack_ex(tnow, ev->func_id, ev->obj_inst, ev->val != 0 ? 1u : 0u);
             }
         }
     } else if (ev->kind == HUD_OEM_EV_HW_ACK) {
@@ -1869,16 +1664,17 @@ static uint64_t hud_bridge_tick_active(int vmost_fd, const HudRenderFrame *frame
             event_log("[HUD_OEM_ACK_TIMEOUT] func=0x%04x inst=0x%04x -> fallback restore",
                       (unsigned)g_hud.oem_wait_func, (unsigned)g_hud.oem_wait_inst);
             g_hud.oem_wait_ack = 0;
-            g_hud.oem_wait_long_coalesce = 0;
+            g_hud.oem_preempt_quiet = 0;
             g_hud.need_full_restore = 0;
             g_hud.restore_at_ms = 0;
             hud_session_render_frame(vmost_fd, frame, 1);
             tnow = now_ms();
         }
     } else if (g_hud.need_full_restore && g_hud.restore_at_ms != 0 && tnow < g_hud.restore_at_ms) {
-        /* Still coalescing after OEM clear / child touch; do not bypass via last_hash == 0. */
+        /* Still in OEM quiet preempt window or post-clear coalesce; do not bypass via last_hash == 0. */
     } else if (g_hud.last_hash == 0 || g_hud.need_full_restore) {
         g_hud.need_full_restore = 0;
+        g_hud.oem_preempt_quiet = 0;
         g_hud.restore_at_ms = 0;
         hud_session_render_frame(vmost_fd, frame, 1);
         tnow = now_ms();
@@ -1961,14 +1757,14 @@ static void hud_ctl_reconcile_oem_yield_change(uint8_t prev_oem_yield) {
     if (prev_oem_yield == g_cfg.oem_yield) return;
     if (!g_cfg.oem_yield) {
         g_hud.oem_wait_ack = 0;
-        g_hud.oem_wait_long_coalesce = 0;
+        g_hud.oem_preempt_quiet = 0;
         g_hud.oem_wait_sw_zero_off = 0;
         g_hud.oem_wait_deadline_ms = 0;
         g_hud.restore_at_ms = 0;
         g_hud.frame_hidden_for_oem = 0;
     } else if (g_hud.open && g_oem.active_count > 0) {
         for (int i = 0; i < g_oem.active_count; i++) {
-            hud_oem_apply_yield_frame(g_vmost_fd, g_oem.active_insts[i], 0);
+            hud_oem_apply_yield_frame(g_vmost_fd, g_oem.active_insts[i]);
         }
     }
 }
